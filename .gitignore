@@ -1,0 +1,21 @@
+/target
+**/*.rs.bk
+*.pdb
+
+# Runtime data & SQLite
+/data
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.local
+
+# Frontend (M3)
+web/node_modules
+web/dist
+*.tsbuildinfo
+
+# Logs & temp
+*.log
+.DS_Store
+Thumbs.db

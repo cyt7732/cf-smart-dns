@@ -1,0 +1,31 @@
+services:
+  cf-smart-dns:
+    image: ghcr.io/cyt7732/cf-smart-dns:latest
+    # 本地自构建时可取消注释下行：
+    # build: .
+    container_name: cf-smart-dns
+    restart: unless-stopped
+    ports:
+      - "${WEB_PORT:-19401}:19401"
+    volumes:
+      - ./data:/data
+      # 如需从旧版 CloudflareFastCDN 导入 seed_pool.json / subnet_scores.json，可临时只读挂载旧数据目录：
+      # - /path/to/legacy-cloudflarefastcdn/data:/legacy-data:ro
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      WEB_PORT: 19401
+      # 首次在 NAS 上对照试跑一晚建议设为 true，确认表现优于旧版后改为 false 切正式生产：
+      DRY_RUN: ${DRY_RUN:-false}
+      # 以下配置项也可留空，启动后在 Web 管理页面中填写并热生效：
+      CLOUDFLARE_API_TOKEN: ${CLOUDFLARE_API_TOKEN:-}
+      CLOUDFLARE_DOMAINS: ${CLOUDFLARE_DOMAINS:-}
+      DNS_TTL: ${DNS_TTL:-60}
+      RECORD_COUNT: ${RECORD_COUNT:-1}
+      HTTP_PROBE_URL: ${HTTP_PROBE_URL:-https://www.visa.cn/}
+      HTTP_SPEEDTEST_URL: ${HTTP_SPEEDTEST_URL:-}
+      MIN_SPEED_MBPS: ${MIN_SPEED_MBPS:-4.0}
+      TARGET_SPEED_MBPS: ${TARGET_SPEED_MBPS:-10.0}
+      RUN_MINUTES: ${RUN_MINUTES:-60}
+      WEBHOOK_URL: ${WEBHOOK_URL:-}
+      WEB_USERNAME: ${WEB_USERNAME:-admin}
+      WEB_PASSWORD: ${WEB_PASSWORD:-}

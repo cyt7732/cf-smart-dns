@@ -1,0 +1,13 @@
+.git
+.github
+target
+data
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.local
+web/node_modules
+web/dist
+*.tsbuildinfo
+*.log
