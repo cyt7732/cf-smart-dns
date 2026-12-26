@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
+use rustls::ClientConfig;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock};
 
@@ -10,7 +11,7 @@ use crate::config::AppConfig;
 use crate::db::{Database, MetricPoint, NewEventRecord};
 use crate::dns::{CloudflareDnsProvider, DnsProvider, PropagationTracker};
 use crate::monitor::notify::{WebhookEvent, WebhookEventKind, WebhookNotifier};
-use crate::probe::{ColoFilter, HttpProber};
+use crate::probe::{ColoFilter, HttpProber, default_tls_config};
 use crate::strategy::regime::{Regime, RegimeEngine};
 use crate::strategy::score::ProbeScore;
 use crate::strategy::seed::SeedPool;
@@ -49,11 +50,21 @@ pub struct HealthMonitorDeps {
 /// Independent steady-state health monitor + 5-seed small-cohort quick switcher (Spec §3.3).
 pub struct HealthMonitor {
     deps: HealthMonitorDeps,
+    /// Shared TLS client config to reuse rustls's TLS 1.3 session cache and embedded
+    /// `webpki-roots` store across periodic health ticks.
+    tls_config: Option<Arc<ClientConfig>>,
 }
 
 impl HealthMonitor {
     pub fn new(deps: HealthMonitorDeps) -> Self {
-        Self { deps }
+        let tls_config = match default_tls_config() {
+            Ok(cfg) => Some(cfg),
+            Err(e) => {
+                tracing::warn!(error = %e, "初始化健康监测共享 TLS 配置失败，将在探测时回退重建");
+                None
+            }
+        };
+        Self { deps, tls_config }
     }
 
     /// Run continuously until `shutdown` signal triggers.
@@ -112,13 +123,25 @@ impl HealthMonitor {
         let Ok(probe_url) = cfg.probe_uri() else {
             return bad_streak;
         };
-        let Ok(prober) = HttpProber::new(
-            probe_url,
-            Duration::from_millis(cfg.http_probe_timeout_ms),
-            cfg.http_probe_headers.clone(),
-            ColoFilter::new(cfg.colo_allow.clone(), cfg.colo_block.clone()),
-        ) else {
-            return bad_streak;
+        let timeout = Duration::from_millis(cfg.http_probe_timeout_ms);
+        let colo_filter = ColoFilter::new(cfg.colo_allow.clone(), cfg.colo_block.clone());
+        let prober = match &self.tls_config {
+            Some(tls_config) => HttpProber::with_shared_tls(
+                probe_url,
+                timeout,
+                cfg.http_probe_headers.clone(),
+                colo_filter,
+                Arc::clone(tls_config),
+            ),
+            None => match HttpProber::new(
+                probe_url,
+                timeout,
+                cfg.http_probe_headers.clone(),
+                colo_filter,
+            ) {
+                Ok(p) => p,
+                Err(_) => return bad_streak,
+            },
         };
 
         let threshold_ms = compute_health_slow_threshold(state.env_warm_ms);

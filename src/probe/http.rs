@@ -132,14 +132,30 @@ impl HttpProber {
         extra_headers: Vec<(String, String)>,
         colo_filter: ColoFilter,
     ) -> Result<Self> {
-        Ok(Self {
+        Ok(Self::with_shared_tls(
+            probe_url,
+            timeout,
+            extra_headers,
+            colo_filter,
+            default_tls_config()?,
+        ))
+    }
+
+    pub fn with_shared_tls(
+        probe_url: Url,
+        timeout: Duration,
+        extra_headers: Vec<(String, String)>,
+        colo_filter: ColoFilter,
+        tls_config: Arc<ClientConfig>,
+    ) -> Self {
+        Self {
             probe_url,
             port_override: None,
             timeout,
             extra_headers,
             colo_filter,
-            tls_config: default_tls_config()?,
-        })
+            tls_config,
+        }
     }
 
     pub fn with_tls_config(mut self, tls_config: Arc<ClientConfig>) -> Self {
@@ -664,6 +680,55 @@ mod tests {
         assert!(!stats.skip_node);
         // Critical invariant: all 5 probes ran over ONE single TCP/TLS connection!
         assert_eq!(conn_count.load(Ordering::SeqCst), 1);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn with_shared_tls_reuses_exact_arc_and_probes_https_cleanly() {
+        let (port, client_cfg, conn_count, server) =
+            spawn_mock_tls_server(vec![b"h2".to_vec()], "SIN", StatusCode::OK).await;
+
+        let url = Url::parse(&format!("https://edge.test.local:{port}/")).unwrap();
+        let prober_a = HttpProber::with_shared_tls(
+            url.clone(),
+            Duration::from_secs(3),
+            vec![],
+            ColoFilter::default(),
+            Arc::clone(&client_cfg),
+        );
+        let prober_b = HttpProber::with_shared_tls(
+            url,
+            Duration::from_secs(3),
+            vec![],
+            ColoFilter::default(),
+            Arc::clone(&client_cfg),
+        );
+
+        assert!(Arc::ptr_eq(&prober_a.tls_config, &client_cfg));
+        assert!(Arc::ptr_eq(&prober_a.tls_config, &prober_b.tls_config));
+
+        for prober in [&prober_a, &prober_b] {
+            let stats = prober
+                .probe_connection(
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    3,
+                    Duration::ZERO,
+                    Duration::ZERO,
+                    2,
+                )
+                .await;
+            assert_eq!(stats.success, 3);
+            assert!(stats.cold_succeeded);
+            assert!(stats.tcp_ms.is_some());
+            assert!(stats.tls_ms.is_some());
+            assert!(stats.ttfb_ms.is_some());
+            assert_eq!(stats.warm_ms.len(), 2);
+            assert_eq!(stats.colo.as_deref(), Some("SIN"));
+            assert!(!stats.skip_node);
+        }
+
+        assert_eq!(conn_count.load(Ordering::SeqCst), 2);
 
         server.abort();
     }
