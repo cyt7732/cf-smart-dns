@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.0.1] - 2026-12-26
+
+### Fixed
+- **种子池「僵尸种子」锁死修复 (`src/strategy/seed.rs`, `src/scheduler.rs`)**：本轮精测过的已有种子即使未进入 Top 5 下载测速或被带宽软淘汰，也会回写最新真实评分并按序更新（带宽硬错误继续累计失败并淘汰，未入库尾部节点不误入池），避免劣化节点长期霸占种子槽位挤出优质节点。
+
+### Improved
+- **独立健康监测复用 TLS 会话缓存 (`src/probe/http.rs`, `src/monitor/health.rs`)**：新增 `HttpProber::with_shared_tls` 并在 `HealthMonitor` 实例级共享 `Arc<rustls::ClientConfig>`，保留 rustls TLS 1.3 Session Ticket 缓存并消除每 3 分钟重建 `webpki-roots` 证书库开销，对齐主优选的冷启动 TLS 观测口径。
+- **版本号与更新日志统一 (`Cargo.toml`, `src/web/api.rs`)**：Webhook 连通性测试消息改为动态读取 `CARGO_PKG_VERSION`，同步新增 v1.0.1 更新日志条目。
+
 ## [1.0.0] - 2026-12-26
 
 ### Highlights

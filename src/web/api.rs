@@ -744,7 +744,11 @@ pub async fn action_test_webhook(
     let template = payload.template.or(cfg.webhook_template.clone());
     let ev = WebhookEvent::new(
         WebhookEventKind::Test,
-        "这是一条来自 cf-smart-dns v1.0.0 的 Webhook 连通性测试消息。",
+        concat!(
+            "这是一条来自 cf-smart-dns v",
+            env!("CARGO_PKG_VERSION"),
+            " 的 Webhook 连通性测试消息。"
+        ),
     );
 
     state
@@ -800,6 +804,15 @@ pub async fn get_changelog() -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "current": env!("CARGO_PKG_VERSION"),
         "releases": [
+            {
+                "version": "1.0.1",
+                "date": "2026-12-26",
+                "title": "种子池僵尸种子修复与健康监测 TLS 会话复用",
+                "highlights": [
+                    "修复种子池「僵尸种子」锁死问题：本轮精测过的已有种子即使未进入 Top 5 下载测速或被带宽软淘汰，也会回写最新真实评分并按序更新，避免劣化节点长期霸占种子槽位挤出优质节点",
+                    "优化独立健康监测复用 rustls::ClientConfig TLS 会话缓存，消除每 3 分钟重建证书库开销并对齐主优选的冷启动 TLS 观测口径"
+                ]
+            },
             {
                 "version": "1.0.0",
                 "date": "2026-12-26",
@@ -887,7 +900,7 @@ mod tests {
         assert_eq!(r_ok.status(), StatusCode::OK);
         let bytes = r_ok.into_body().collect().await.unwrap().to_bytes();
         let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(v["version"], "1.0.0");
+        assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(v["runtime"]["regime"], "normal");
 
         // 3. Mutating PUT without CSRF header -> 403
@@ -923,7 +936,7 @@ mod tests {
             .unwrap();
         assert_eq!(r_put.status(), StatusCode::OK);
 
-        // 5. Changelog endpoint returns v1.0.0
+        // 5. Changelog endpoint returns current version and latest 1.0.1 release entry
         let r_cl = app
             .oneshot(
                 Request::builder()
@@ -935,5 +948,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r_cl.status(), StatusCode::OK);
+        let cl_bytes = r_cl.into_body().collect().await.unwrap().to_bytes();
+        let cl: serde_json::Value = serde_json::from_slice(&cl_bytes).unwrap();
+        assert_eq!(cl["current"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(cl["releases"][0]["version"], "1.0.1");
     }
 }
