@@ -115,6 +115,33 @@ impl SeedPool {
         self.entries.truncate(SEED_POOL_CAPACITY);
     }
 
+    /// Update an already-enrolled seed's metrics without admitting new candidates.
+    /// Overwrites `mbps` unconditionally so unmeasured degraded seeds do not retain stale speed.
+    /// Returns `true` if `ip` was present in the pool and updated.
+    pub fn update_existing(
+        &mut self,
+        ip: IpAddr,
+        colo: Option<String>,
+        score: f64,
+        warm_ms: f64,
+        mbps: Option<f64>,
+        now_ts: i64,
+    ) -> bool {
+        let Some(existing) = self.entries.iter_mut().find(|e| e.ip == ip) else {
+            return false;
+        };
+        if colo.is_some() {
+            existing.colo = colo;
+        }
+        existing.score = score;
+        existing.warm_ms = warm_ms;
+        existing.mbps = mbps;
+        existing.consec_failures = 0;
+        existing.last_seen = now_ts;
+        self.entries.sort_by(|a, b| a.score.total_cmp(&b.score));
+        true
+    }
+
     /// Select seeds for serial refinement (default `count = 4`):
     /// Top `count - 1` by score + 1 stalest (`last_seen` oldest) from the remainder.
     pub fn select_for_refine(&self, count: usize) -> Vec<IpAddr> {
@@ -219,5 +246,126 @@ mod tests {
         assert!(pool.contains(ip));
         assert!(pool.record_failure(ip, true, 1050));
         assert!(!pool.contains(ip));
+    }
+
+    #[test]
+    fn update_existing_refreshes_enrolled_seed_and_never_admits_non_seed() {
+        let mut pool = SeedPool::default();
+        let existing_ip = IpAddr::V4(Ipv4Addr::new(104, 16, 1, 1));
+        let other_ip = IpAddr::V4(Ipv4Addr::new(104, 16, 1, 2));
+        let unlisted_ip = IpAddr::V4(Ipv4Addr::new(104, 16, 9, 9));
+
+        pool.add_or_update(
+            existing_ip,
+            Some("HKG".into()),
+            125.0,
+            110.0,
+            Some(18.5),
+            1000,
+        );
+        pool.add_or_update(
+            other_ip,
+            Some("SIN".into()),
+            260.0,
+            240.0,
+            Some(12.0),
+            1000,
+        );
+        assert!(!pool.record_failure(existing_ip, true, 1010));
+        assert_eq!(pool.entries()[0].consec_failures, 1);
+
+        // Unlisted tail candidate must NOT be admitted even with a better score
+        assert!(!pool.update_existing(unlisted_ip, Some("NRT".into()), 90.0, 85.0, None, 2000));
+        assert!(!pool.contains(unlisted_ip));
+        assert_eq!(pool.len(), 2);
+
+        // Existing seed refreshed with None colo preserves prior colo, clears stale mbps,
+        // resets consec_failures, updates timestamp, and re-sorts ascending by score
+        assert!(pool.update_existing(existing_ip, None, 480.0, 450.0, None, 2000));
+        assert_eq!(pool.entries()[0].ip, other_ip);
+        assert_eq!(pool.entries()[1].ip, existing_ip);
+        let refreshed = &pool.entries()[1];
+        assert_eq!(refreshed.colo.as_deref(), Some("HKG"));
+        assert!((refreshed.score - 480.0).abs() < 1e-6);
+        assert!((refreshed.warm_ms - 450.0).abs() < 1e-6);
+        assert_eq!(refreshed.mbps, None);
+        assert_eq!(refreshed.consec_failures, 0);
+        assert_eq!(refreshed.last_seen, 2000);
+
+        // Updating with Some(colo) and measured low speed overwrites both cleanly
+        assert!(pool.update_existing(
+            existing_ip,
+            Some("NRT".into()),
+            350.0,
+            310.0,
+            Some(1.4),
+            2100,
+        ));
+        let updated = &pool.entries()[1];
+        assert_eq!(updated.colo.as_deref(), Some("NRT"));
+        assert!((updated.score - 350.0).abs() < 1e-6);
+        assert_eq!(updated.mbps, Some(1.4));
+        assert_eq!(updated.last_seen, 2100);
+    }
+
+    #[test]
+    fn degraded_zombie_seed_is_evicted_when_fresher_winners_arrive() {
+        let mut pool = SeedPool::default();
+        // 3 morning seeds with low scores + 7 afternoon seeds filling capacity 10
+        for i in 1..=3u8 {
+            let ip = IpAddr::V4(Ipv4Addr::new(104, 16, 1, i));
+            pool.add_or_update(
+                ip,
+                Some("HKG".into()),
+                120.0 + i as f64,
+                110.0,
+                Some(20.0),
+                1000,
+            );
+        }
+        for i in 4..=10u8 {
+            let ip = IpAddr::V4(Ipv4Addr::new(104, 16, 1, i));
+            pool.add_or_update(
+                ip,
+                Some("SIN".into()),
+                220.0 + i as f64 * 10.0,
+                210.0,
+                Some(12.0),
+                1500,
+            );
+        }
+        assert_eq!(pool.len(), SEED_POOL_CAPACITY);
+
+        // The 3 morning seeds degrade outside Top-5 in afternoon refine
+        for (idx, degraded_score) in [(1u8, 450.0), (2u8, 820.0), (3u8, 1905.0)] {
+            let ip = IpAddr::V4(Ipv4Addr::new(104, 16, 1, idx));
+            assert!(pool.update_existing(ip, Some("HKG".into()), degraded_score, 400.0, None, 2000));
+        }
+
+        // Non-seed tail candidate is ignored
+        let non_seed_tail = IpAddr::V4(Ipv4Addr::new(104, 16, 9, 1));
+        assert!(!pool.update_existing(non_seed_tail, Some("NRT".into()), 390.0, 380.0, None, 2000));
+
+        // 5 fresher verified winners arrive
+        for i in 1..=5u8 {
+            let ip = IpAddr::V4(Ipv4Addr::new(104, 16, 2, i));
+            pool.add_or_update(
+                ip,
+                Some("HKG".into()),
+                240.0 + i as f64 * 10.0,
+                230.0,
+                Some(14.0),
+                2000,
+            );
+        }
+
+        assert_eq!(pool.len(), SEED_POOL_CAPACITY);
+        assert!(!pool.contains(non_seed_tail));
+        for i in 1..=3u8 {
+            assert!(!pool.contains(IpAddr::V4(Ipv4Addr::new(104, 16, 1, i))));
+        }
+        for i in 1..=5u8 {
+            assert!(pool.contains(IpAddr::V4(Ipv4Addr::new(104, 16, 2, i))));
+        }
     }
 }

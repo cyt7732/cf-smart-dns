@@ -28,7 +28,8 @@ use crate::strategy::regime::{Regime, RegimeEngine};
 use crate::strategy::score::ProbeScore;
 use crate::strategy::seed::{SEED_POOL_CAPACITY, SeedPool};
 use crate::strategy::speed_gate::{
-    ScoredCandidate, SpeedCandidateInput, SpeedGateConfig, apply_speed_gate,
+    SPEED_PENALTY_MAX_WEIGHT, ScoredCandidate, SpeedCandidateInput, SpeedGateConfig,
+    apply_speed_gate,
 };
 use crate::strategy::subnet::{SubnetScoreTable, load_subnets_from_path_or_default};
 use crate::strategy::switch::{SwitchEvalInput, evaluate_switch};
@@ -919,6 +920,7 @@ impl AppRuntime {
         let final_ranked: Vec<ScoredCandidate>;
         let seed_eligible: Vec<ScoredCandidate>;
         let mut reject_notes_by_ip: HashMap<IpAddr, String> = HashMap::new();
+        let mut speed_rejected_hard_by_ip: HashMap<IpAddr, bool> = HashMap::new();
         let mut measured_mbps_by_ip: HashMap<IpAddr, f64> = HashMap::new();
         let mut final_scores_by_ip: HashMap<IpAddr, f64> = HashMap::new();
 
@@ -1034,6 +1036,7 @@ impl AppRuntime {
 
                 for rej in &gate.rejected {
                     reject_notes_by_ip.insert(rej.ip, rej.reason.clone());
+                    speed_rejected_hard_by_ip.insert(rej.ip, rej.is_hard_error);
                     // Spec §3.2: ONLY hard speed-test failure penalizes subnet, NEVER low positive speed
                     if rej.is_hard_error && !tcp_outcome.proxy_anomaly {
                         subnet_table.record_http_failure(rej.ip, Utc::now().timestamp());
@@ -1042,6 +1045,8 @@ impl AppRuntime {
 
                 if !gate.tested_passed.is_empty() {
                     seed_eligible = gate.tested_passed.clone();
+                } else if gate.all_speed_tests_failed {
+                    seed_eligible = Vec::new();
                 } else {
                     seed_eligible = gate.all_survivors();
                 }
@@ -1095,17 +1100,29 @@ impl AppRuntime {
             self.notifier.send_if_configured(cfg, &ev).await;
         }
 
-        // 8. Update SeedPool (Top 10 verified winners only) & SubnetScoreTable (Relative HTTP Score)
-        for item in seed_eligible.iter().take(SEED_POOL_CAPACITY) {
-            seed_pool.add_or_update(
-                item.ip,
-                item.colo.clone(),
-                item.final_score,
-                item.warm_ms,
-                item.mbps,
-                now_end,
-            );
-        }
+        // 8. Update SeedPool (refresh refined existing seeds, then upsert Top 10 winners)
+        //    & SubnetScoreTable (Relative HTTP Score)
+        let seed_observations: Vec<SeedRoundObservation> = refined_all
+            .iter()
+            .map(|r| SeedRoundObservation {
+                ip: r.ip,
+                colo: r.stats.colo.clone(),
+                raw_score: r.raw_score,
+                warm_ms: r.warm_ms,
+                passed_http: r.passed_http,
+            })
+            .collect();
+        reconcile_seed_pool(
+            &mut seed_pool,
+            &SeedRoundReconcileInput {
+                refined: &seed_observations,
+                seed_eligible: &seed_eligible,
+                speed_rejected_hard_by_ip: &speed_rejected_hard_by_ip,
+                measured_mbps_by_ip: &measured_mbps_by_ip,
+                final_scores_by_ip: &final_scores_by_ip,
+                now_ts: now_end,
+            },
+        );
         self.db.replace_seeds(&seed_pool.to_rows())?;
 
         if !tcp_outcome.proxy_anomaly {
@@ -1525,5 +1542,325 @@ async fn sleep_range(min: Duration, max: Duration) {
     };
     if !dur.is_zero() {
         tokio::time::sleep(dur).await;
+    }
+}
+
+struct SeedRoundObservation {
+    ip: IpAddr,
+    colo: Option<String>,
+    raw_score: f64,
+    warm_ms: f64,
+    passed_http: bool,
+}
+
+struct SeedRoundReconcileInput<'a> {
+    refined: &'a [SeedRoundObservation],
+    seed_eligible: &'a [ScoredCandidate],
+    speed_rejected_hard_by_ip: &'a HashMap<IpAddr, bool>,
+    measured_mbps_by_ip: &'a HashMap<IpAddr, f64>,
+    final_scores_by_ip: &'a HashMap<IpAddr, f64>,
+    now_ts: i64,
+}
+
+/// Step 8 SeedPool reconciliation:
+/// 1) Existing seeds tested in this round that failed speed-gate with a hard error record a hard
+///    failure; soft low-speed rejections refresh with a max-penalized score instead of hard-evicting;
+///    untested tail seeds (outside Top-N winners) refresh their score and clear stale `mbps`.
+/// 2) Verified `seed_eligible` winners (up to `SEED_POOL_CAPACITY`) are then upserted, sorting
+///    ascending by score and truncating so fresher winners naturally evict degraded zombie seeds.
+fn reconcile_seed_pool(seed_pool: &mut SeedPool, input: &SeedRoundReconcileInput<'_>) {
+    let upsert_winners = &input.seed_eligible[..input.seed_eligible.len().min(SEED_POOL_CAPACITY)];
+    let winner_ips: HashSet<IpAddr> = upsert_winners.iter().map(|c| c.ip).collect();
+
+    for obs in input.refined {
+        if !obs.passed_http || !seed_pool.contains(obs.ip) {
+            // HTTP hard failures already called `seed_pool.record_failure(ip, true, ...)` in Step 5;
+            // non-seed candidates outside `seed_eligible` must never be admitted.
+            continue;
+        }
+
+        if let Some(&is_hard_error) = input.speed_rejected_hard_by_ip.get(&obs.ip) {
+            if is_hard_error {
+                seed_pool.record_failure(obs.ip, true, input.now_ts);
+            } else {
+                let penalized_score = obs.raw_score * (1.0 + SPEED_PENALTY_MAX_WEIGHT);
+                let measured_mbps = input.measured_mbps_by_ip.get(&obs.ip).copied();
+                seed_pool.update_existing(
+                    obs.ip,
+                    obs.colo.clone(),
+                    penalized_score,
+                    obs.warm_ms,
+                    measured_mbps,
+                    input.now_ts,
+                );
+            }
+        } else if !winner_ips.contains(&obs.ip) {
+            let score = input
+                .final_scores_by_ip
+                .get(&obs.ip)
+                .copied()
+                .unwrap_or(obs.raw_score);
+            seed_pool.update_existing(
+                obs.ip,
+                obs.colo.clone(),
+                score,
+                obs.warm_ms,
+                None,
+                input.now_ts,
+            );
+        }
+    }
+
+    for item in upsert_winners {
+        seed_pool.add_or_update(
+            item.ip,
+            item.colo.clone(),
+            item.final_score,
+            item.warm_ms,
+            item.mbps,
+            input.now_ts,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    fn ip(octet3: u8, octet4: u8) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(104, 16, octet3, octet4))
+    }
+
+    fn speed_input(
+        ip: IpAddr,
+        colo: &str,
+        raw_score: f64,
+        warm_ms: f64,
+        speed_tested: bool,
+        mbps: Option<f64>,
+    ) -> SpeedCandidateInput {
+        SpeedCandidateInput {
+            ip,
+            colo: Some(colo.into()),
+            raw_score,
+            warm_ms,
+            cold_ms: warm_ms + 120.0,
+            tcp_ms: Some(40.0),
+            tls_ms: Some(90.0),
+            speed_tested,
+            speed_ok: mbps.is_some(),
+            mbps,
+            speed_error: if speed_tested && mbps.is_none() {
+                Some("timeout".into())
+            } else {
+                None
+            },
+        }
+    }
+
+    fn run_gate_and_reconcile(
+        seed_pool: &mut SeedPool,
+        candidates: &[SpeedCandidateInput],
+        env_speed_mbps: f64,
+        cfg: &SpeedGateConfig,
+        now_ts: i64,
+    ) {
+        let gate = apply_speed_gate(candidates, env_speed_mbps, cfg);
+
+        let mut speed_rejected_hard_by_ip = HashMap::new();
+        for rej in &gate.rejected {
+            speed_rejected_hard_by_ip.insert(rej.ip, rej.is_hard_error);
+        }
+
+        let mut measured_mbps_by_ip = HashMap::new();
+        for c in candidates {
+            if let Some(m) = c.mbps {
+                measured_mbps_by_ip.insert(c.ip, m);
+            }
+        }
+
+        let seed_eligible = if !gate.tested_passed.is_empty() {
+            gate.tested_passed.clone()
+        } else if gate.all_speed_tests_failed {
+            Vec::new()
+        } else {
+            gate.all_survivors()
+        };
+
+        let mut final_scores_by_ip = HashMap::new();
+        for s in gate.all_survivors() {
+            final_scores_by_ip.insert(s.ip, s.final_score);
+        }
+
+        let refined: Vec<SeedRoundObservation> = candidates
+            .iter()
+            .map(|c| SeedRoundObservation {
+                ip: c.ip,
+                colo: c.colo.clone(),
+                raw_score: c.raw_score,
+                warm_ms: c.warm_ms,
+                passed_http: true,
+            })
+            .collect();
+
+        reconcile_seed_pool(
+            seed_pool,
+            &SeedRoundReconcileInput {
+                refined: &refined,
+                seed_eligible: &seed_eligible,
+                speed_rejected_hard_by_ip: &speed_rejected_hard_by_ip,
+                measured_mbps_by_ip: &measured_mbps_by_ip,
+                final_scores_by_ip: &final_scores_by_ip,
+                now_ts,
+            },
+        );
+    }
+
+    #[test]
+    fn reconcile_refreshes_and_evicts_zombie_seed_without_admitting_unverified_tail() {
+        let zombie = ip(1, 1);
+        let non_seed_tail = ip(9, 9);
+
+        // Full 10-seed pool: zombie frozen at stale morning score 125.0 + 9 afternoon seeds
+        let mut full_pool = SeedPool::default();
+        full_pool.add_or_update(zombie, Some("HKG".into()), 125.0, 110.0, Some(18.0), 1000);
+        for i in 2..=10u8 {
+            full_pool.add_or_update(
+                ip(1, i),
+                Some("SIN".into()),
+                250.0 + i as f64 * 10.0,
+                240.0,
+                Some(12.0),
+                1500,
+            );
+        }
+
+        let mut candidates = Vec::new();
+        // 5 fresh speed-verified winners (scores 240..280)
+        for i in 1..=5u8 {
+            let s = 230.0 + i as f64 * 10.0;
+            candidates.push(speed_input(ip(2, i), "HKG", s, s - 10.0, true, Some(14.0)));
+        }
+        // Zombie seed passes HTTP outside Top-5 with terrible score 520.0 (untested tail)
+        candidates.push(speed_input(zombie, "NRT", 520.0, 490.0, false, None));
+        // Non-seed tail candidate also passes HTTP outside Top-5
+        candidates.push(speed_input(non_seed_tail, "NRT", 410.0, 390.0, false, None));
+
+        run_gate_and_reconcile(
+            &mut full_pool,
+            &candidates,
+            12.0,
+            &SpeedGateConfig::default(),
+            2000,
+        );
+
+        assert_eq!(full_pool.len(), SEED_POOL_CAPACITY);
+        assert!(!full_pool.contains(zombie));
+        assert!(!full_pool.contains(non_seed_tail));
+        for i in 1..=5u8 {
+            assert!(full_pool.contains(ip(2, i)));
+        }
+
+        // Non-full pool: zombie stays enrolled but is refreshed (no stale 125 / stale mbps)
+        let mut partial_pool = SeedPool::default();
+        partial_pool.add_or_update(zombie, Some("HKG".into()), 125.0, 110.0, Some(18.0), 1000);
+        run_gate_and_reconcile(
+            &mut partial_pool,
+            &candidates,
+            12.0,
+            &SpeedGateConfig::default(),
+            2000,
+        );
+        assert_eq!(partial_pool.len(), 6);
+        assert!(!partial_pool.contains(non_seed_tail));
+        let zombie_entry = partial_pool
+            .entries()
+            .iter()
+            .find(|e| e.ip == zombie)
+            .expect("zombie kept in non-full pool");
+        assert!((zombie_entry.score - 520.0).abs() < 1e-6);
+        assert!((zombie_entry.warm_ms - 490.0).abs() < 1e-6);
+        assert_eq!(zombie_entry.colo.as_deref(), Some("NRT"));
+        assert_eq!(zombie_entry.mbps, None);
+        assert_eq!(zombie_entry.consec_failures, 0);
+        assert_eq!(zombie_entry.last_seen, 2000);
+        assert_eq!(partial_pool.entries().last().unwrap().ip, zombie);
+    }
+
+    #[test]
+    fn reconcile_penalizes_soft_rejected_existing_seed_without_hard_eviction() {
+        let slow_seed = ip(1, 1);
+        let mut pool = SeedPool::default();
+        pool.add_or_update(slow_seed, Some("HKG".into()), 125.0, 110.0, Some(16.0), 1000);
+
+        let cfg = SpeedGateConfig::default(); // min=4.0, target=10.0
+        let candidates = vec![
+            speed_input(slow_seed, "SIN", 200.0, 185.0, true, Some(1.5)), // below eff_min -> soft reject
+            speed_input(ip(2, 1), "HKG", 220.0, 210.0, true, Some(12.0)),
+            speed_input(ip(2, 2), "HKG", 230.0, 220.0, true, Some(14.0)),
+            speed_input(ip(2, 3), "HKG", 240.0, 230.0, true, Some(15.0)),
+            speed_input(ip(2, 4), "HKG", 250.0, 240.0, true, Some(16.0)),
+        ];
+
+        // Even across two consecutive soft rejections, existing seed is penalized, not hard-evicted
+        run_gate_and_reconcile(&mut pool, &candidates, 12.0, &cfg, 2000);
+        run_gate_and_reconcile(&mut pool, &candidates, 12.0, &cfg, 2600);
+
+        let entry = pool
+            .entries()
+            .iter()
+            .find(|e| e.ip == slow_seed)
+            .expect("soft-rejected seed must not be hard-evicted");
+        let expected_score = 200.0 * (1.0 + SPEED_PENALTY_MAX_WEIGHT);
+        assert!((entry.score - expected_score).abs() < 1e-6);
+        assert!((entry.warm_ms - 185.0).abs() < 1e-6);
+        assert_eq!(entry.colo.as_deref(), Some("SIN"));
+        assert_eq!(entry.mbps, Some(1.5));
+        assert_eq!(entry.consec_failures, 0);
+        assert_eq!(entry.last_seen, 2600);
+        // Penalized score (290.0) ranks behind the four verified winners (220..250)
+        assert_eq!(pool.entries().last().unwrap().ip, slow_seed);
+    }
+
+    #[test]
+    fn reconcile_hard_error_increments_failures_and_evicts_on_second_failure() {
+        let broken_seed = ip(1, 1);
+        let mut pool = SeedPool::default();
+        pool.add_or_update(broken_seed, Some("HKG".into()), 125.0, 110.0, Some(16.0), 1000);
+
+        let cfg = SpeedGateConfig::default();
+        let candidates = vec![
+            speed_input(broken_seed, "HKG", 150.0, 140.0, true, None), // hard speedtest error
+            speed_input(ip(2, 1), "HKG", 220.0, 210.0, true, Some(12.0)),
+            speed_input(ip(2, 2), "HKG", 230.0, 220.0, true, Some(14.0)),
+            speed_input(ip(2, 3), "HKG", 240.0, 230.0, true, Some(15.0)),
+        ];
+
+        // 1st hard failure -> consec_failures = 1, still kept
+        run_gate_and_reconcile(&mut pool, &candidates, 12.0, &cfg, 2000);
+        let entry = pool
+            .entries()
+            .iter()
+            .find(|e| e.ip == broken_seed)
+            .expect("kept after 1st hard failure");
+        assert_eq!(entry.consec_failures, 1);
+        assert_eq!(entry.last_seen, 2000);
+
+        // 2nd consecutive hard failure -> evicted
+        run_gate_and_reconcile(&mut pool, &candidates, 12.0, &cfg, 2600);
+        assert!(!pool.contains(broken_seed));
+
+        // Also verify all_speed_tests_failed fallback (seed_eligible empty) does not resurrect
+        // a hard-failed seed via latency fallback
+        let solo_seed = ip(1, 9);
+        let mut solo_pool = SeedPool::default();
+        solo_pool.add_or_update(solo_seed, Some("HKG".into()), 125.0, 110.0, Some(16.0), 1000);
+        let solo_failed = vec![speed_input(solo_seed, "HKG", 150.0, 140.0, true, None)];
+
+        run_gate_and_reconcile(&mut solo_pool, &solo_failed, 12.0, &cfg, 3000);
+        assert_eq!(solo_pool.entries()[0].consec_failures, 1);
+        run_gate_and_reconcile(&mut solo_pool, &solo_failed, 12.0, &cfg, 3600);
+        assert!(!solo_pool.contains(solo_seed));
     }
 }
