@@ -305,75 +305,137 @@ impl HealthMonitor {
         tracing::info!(
             current_ip = %expected_ip,
             seed_count = candidates.len(),
-            "触发快切：开始对 Top 5 种子执行实时小大盘稳态探测"
+            "触发快切：开始对 Top 5 种子执行并发实时小大盘稳态探测"
         );
 
-        let mut measured = Vec::new();
+        let mut handles = Vec::with_capacity(candidates.len());
         for seed in candidates {
-            let stats = prober
-                .probe_connection(
-                    seed.ip,
-                    HEALTH_PROBE_COUNT,
-                    HEALTH_PROBE_INTERVAL,
-                    HEALTH_PROBE_INTERVAL,
-                    2,
-                )
-                .await;
-            let scored = ProbeScore::compute(&stats);
-            if !stats.skip_node && stats.success >= 2 && scored.valid {
-                measured.push(SeedQuickProbe {
-                    ip: seed.ip,
-                    colo: stats.colo.or(seed.colo),
-                    warm_ms: scored.warm_ms,
-                    cold_ms: scored.cold_ms,
-                    score: scored.score,
-                    mbps: seed.mbps,
-                });
+            let prober = prober.clone();
+            handles.push(tokio::spawn(async move {
+                let stats = prober
+                    .probe_connection(
+                        seed.ip,
+                        HEALTH_PROBE_COUNT,
+                        HEALTH_PROBE_INTERVAL,
+                        HEALTH_PROBE_INTERVAL,
+                        2,
+                    )
+                    .await;
+                let scored = ProbeScore::compute(&stats);
+                if !stats.skip_node && stats.success >= 2 && scored.valid {
+                    Some(SeedQuickProbe {
+                        ip: seed.ip,
+                        colo: stats.colo.or(seed.colo),
+                        warm_ms: scored.warm_ms,
+                        cold_ms: scored.cold_ms,
+                        score: scored.score,
+                        mbps: seed.mbps,
+                    })
+                } else {
+                    None
+                }
+            }));
+        }
+
+        let mut measured = Vec::new();
+        for handle in handles {
+            if let Ok(Some(probe)) = handle.await {
+                measured.push(probe);
             }
         }
 
-        let decision = evaluate_quick_switch(current_hard_failed, current_warm_ms, &measured);
+        if measured.is_empty() {
+            let msg = format!("快切跳过：5 种子实时探测全部不可用（当前 {expected_ip}）");
+            tracing::warn!("{msg}");
+            let _ = self.deps.db.insert_event(&NewEventRecord {
+                ts: now,
+                category: "health".into(),
+                level: "warn".into(),
+                ip: Some(expected_ip.to_string()),
+                target_ip: None,
+                metric_ms: current_warm_ms,
+                threshold: Some(threshold_ms),
+                message: msg,
+            });
+            return;
+        }
 
-        match decision {
-            QuickSwitchDecision::SkipNoHealthySeeds => {
-                let msg = format!("快切跳过：5 种子实时探测全部不可用（当前 {expected_ip}）");
-                tracing::warn!("{msg}");
-                let _ = self.deps.db.insert_event(&NewEventRecord {
-                    ts: now,
-                    category: "health".into(),
-                    level: "warn".into(),
-                    ip: Some(expected_ip.to_string()),
-                    target_ip: None,
-                    metric_ms: current_warm_ms,
-                    threshold: Some(threshold_ms),
-                    message: msg,
-                });
-            }
-            QuickSwitchDecision::NetworkDegradedSkip {
-                cohort_warm_median,
-                best_seed_ip,
-                best_seed_warm_ms,
-                current_warm_ms: cur_ms,
-            } => {
-                // Global network degradation sensed! Skip pointless DNS switch and update env_warm_ms.
-                let _guard = self.deps.switch_lock.lock().await;
-                if let Ok(mut st) = self.deps.db.get_runtime_state() {
-                    let mut engine = RegimeEngine::from_persisted(
-                        Regime::from_db_str(&st.regime),
-                        st.env_warm_ms,
-                        st.env_speed_mbps,
-                        st.regime_since,
+        let mut pending_webhooks: Vec<WebhookEvent> = Vec::new();
+        {
+            let _guard = self.deps.switch_lock.lock().await;
+            let Ok(mut st) = self.deps.db.get_runtime_state() else {
+                return;
+            };
+
+            // Whenever >=3 seeds responded, ALWAYS sync RegimeEngine (whether switching or skipping!)
+            if measured.len() >= 3 {
+                let mut engine = RegimeEngine::from_persisted(
+                    Regime::from_db_str(&st.regime),
+                    st.env_warm_ms,
+                    st.env_speed_mbps,
+                    st.regime_since,
+                );
+                let warm_samples: Vec<f64> = measured.iter().map(|m| m.warm_ms).collect();
+                let reg_up = engine.update_from_health_cohort(&warm_samples, now);
+                st.env_warm_ms = reg_up.env_warm_ms;
+                st.regime = reg_up.current.as_str().to_string();
+                st.regime_since = engine.regime_since;
+                let _ = self.deps.db.save_runtime_state(&st);
+
+                if reg_up.transitioned {
+                    let rmsg = format!(
+                        "小大盘主动感知环境态势切换：{} → {}（env_warm={:.1}ms）",
+                        reg_up.previous.label_zh(),
+                        reg_up.current.label_zh(),
+                        reg_up.env_warm_ms
                     );
-                    let warm_samples: Vec<f64> = measured.iter().map(|m| m.warm_ms).collect();
-                    let reg_up = engine.update_from_health_cohort(&warm_samples, now);
-                    st.env_warm_ms = reg_up.env_warm_ms;
-                    st.regime = reg_up.current.as_str().to_string();
-                    st.regime_since = engine.regime_since;
-                    let _ = self.deps.db.save_runtime_state(&st);
+                    let _ = self.deps.db.insert_event(&NewEventRecord {
+                        ts: now,
+                        category: "regime".into(),
+                        level: "info".into(),
+                        ip: Some(expected_ip.to_string()),
+                        target_ip: None,
+                        metric_ms: Some(reg_up.env_warm_ms),
+                        threshold: None,
+                        message: rmsg.clone(),
+                    });
+                    let mut ev = WebhookEvent::new(WebhookEventKind::RegimeChanged, rmsg);
+                    ev.regime = Some(reg_up.current.as_str().into());
+                    ev.ip = Some(expected_ip.to_string());
+                    pending_webhooks.push(ev);
+                }
+            }
 
+            let eff_threshold = compute_health_slow_threshold(st.env_warm_ms);
+            let decision = evaluate_quick_switch(
+                current_hard_failed,
+                current_warm_ms,
+                &measured,
+                eff_threshold,
+            );
+
+            match decision {
+                QuickSwitchDecision::SkipNoHealthySeeds => {}
+                QuickSwitchDecision::NetworkDegradedSkip {
+                    cohort_warm_median,
+                    best_seed_ip,
+                    best_seed_warm_ms,
+                    current_warm_ms: cur_ms,
+                } => {
+                    let detail = if best_seed_warm_ms > eff_threshold {
+                        format!(
+                            "最优种子 {best_seed_ip} ({:.1}ms) 亦超动态慢阈值 {:.0}ms",
+                            best_seed_warm_ms, eff_threshold
+                        )
+                    } else {
+                        format!(
+                            "最优种子 {best_seed_ip} ({:.1}ms) 未较当前 {expected_ip} ({:.1}ms) 快 ≥25%",
+                            best_seed_warm_ms, cur_ms
+                        )
+                    };
                     let msg = format!(
-                        "快切跳过（判定全网刚劣化）：5 种子稳态中位 {:.1}ms，最优种子 {best_seed_ip} ({:.1}ms) 未较当前 {expected_ip} ({:.1}ms) 快 ≥25%，已同步大盘水位至 {:.1}ms",
-                        cohort_warm_median, best_seed_warm_ms, cur_ms, st.env_warm_ms
+                        "快切跳过（判定全网刚劣化）：种子稳态中位 {:.1}ms，{detail}，当前大盘水位 {:.1}ms",
+                        cohort_warm_median, st.env_warm_ms
                     );
                     tracing::info!("{msg}");
                     let _ = self.deps.db.insert_event(&NewEventRecord {
@@ -383,97 +445,71 @@ impl HealthMonitor {
                         ip: Some(expected_ip.to_string()),
                         target_ip: Some(best_seed_ip.to_string()),
                         metric_ms: Some(cohort_warm_median),
-                        threshold: Some(threshold_ms),
+                        threshold: Some(eff_threshold),
                         message: msg,
                     });
-
-                    if reg_up.transitioned {
-                        let rmsg = format!(
-                            "小大盘主动感知环境态势切换：{} → {}（env_warm={:.1}ms）",
-                            reg_up.previous.label_zh(),
-                            reg_up.current.label_zh(),
-                            reg_up.env_warm_ms
+                }
+                QuickSwitchDecision::Switch { target, reason, .. } => {
+                    if st.current_ip.as_deref() != Some(&expected_ip.to_string()) {
+                        tracing::info!(
+                            expected = %expected_ip,
+                            actual = ?st.current_ip,
+                            "快切取消：主流程已变更当前 IP"
                         );
-                        let _ = self.deps.db.insert_event(&NewEventRecord {
-                            ts: now,
-                            category: "regime".into(),
-                            level: "info".into(),
-                            ip: Some(expected_ip.to_string()),
-                            target_ip: None,
-                            metric_ms: Some(reg_up.env_warm_ms),
-                            threshold: None,
-                            message: rmsg.clone(),
-                        });
-                        let mut ev = WebhookEvent::new(WebhookEventKind::RegimeChanged, rmsg);
-                        ev.regime = Some(reg_up.current.as_str().into());
-                        ev.ip = Some(expected_ip.to_string());
-                        self.deps.notifier.send_if_configured(cfg, &ev).await;
+                    } else {
+                        let dns_ok = sync_rank0_dns(
+                            cfg,
+                            &[target.ip],
+                            &self.deps.propagation,
+                            &self.deps.db,
+                            &self.deps.notifier,
+                            "快切",
+                        )
+                        .await;
+                        if dns_ok {
+                            // Spec §3.3: write the seed's REAL steady-state score (never 0!)
+                            st.current_ip = Some(target.ip.to_string());
+                            st.current_colo = target.colo.clone();
+                            st.current_score = target.score;
+                            st.current_warm_ms = target.warm_ms;
+                            st.current_cold_ms = target.cold_ms;
+                            st.current_mbps = target.mbps;
+                            st.last_switch_at = Some(now);
+                            st.consec_failures = 0;
+                            let _ = self.deps.db.save_runtime_state(&st);
+
+                            let msg = format!(
+                                "快切完成：{expected_ip} → {}（机房 {}，稳态 {:.1}ms，评分 {:.1}；{reason}）",
+                                target.ip,
+                                target.colo.as_deref().unwrap_or("?"),
+                                target.warm_ms,
+                                target.score
+                            );
+                            tracing::warn!("{msg}");
+                            let _ = self.deps.db.insert_event(&NewEventRecord {
+                                ts: now,
+                                category: "switch".into(),
+                                level: "warn".into(),
+                                ip: Some(expected_ip.to_string()),
+                                target_ip: Some(target.ip.to_string()),
+                                metric_ms: Some(target.warm_ms),
+                                threshold: Some(eff_threshold),
+                                message: msg.clone(),
+                            });
+
+                            let mut ev = WebhookEvent::new(WebhookEventKind::FailoverSwitch, msg);
+                            ev.ip = Some(expected_ip.to_string());
+                            ev.target_ip = Some(target.ip.to_string());
+                            ev.regime = Some(st.regime);
+                            pending_webhooks.push(ev);
+                        }
                     }
                 }
             }
-            QuickSwitchDecision::Switch { target, reason, .. } => {
-                let _guard = self.deps.switch_lock.lock().await;
-                let Ok(mut st) = self.deps.db.get_runtime_state() else {
-                    return;
-                };
-                if st.current_ip.as_deref() != Some(&expected_ip.to_string()) {
-                    tracing::info!(
-                        expected = %expected_ip,
-                        actual = ?st.current_ip,
-                        "快切取消：主流程已变更当前 IP"
-                    );
-                    return;
-                }
+        }
 
-                let dns_ok = sync_rank0_dns(
-                    cfg,
-                    &[target.ip],
-                    &self.deps.propagation,
-                    &self.deps.db,
-                    &self.deps.notifier,
-                    "快切",
-                )
-                .await;
-                if !dns_ok {
-                    return;
-                }
-
-                // Spec §3.3: write the seed's REAL steady-state score (never 0!)
-                st.current_ip = Some(target.ip.to_string());
-                st.current_colo = target.colo.clone();
-                st.current_score = target.score;
-                st.current_warm_ms = target.warm_ms;
-                st.current_cold_ms = target.cold_ms;
-                st.current_mbps = target.mbps;
-                st.last_switch_at = Some(now);
-                st.consec_failures = 0;
-                let _ = self.deps.db.save_runtime_state(&st);
-
-                let msg = format!(
-                    "快切完成：{expected_ip} → {}（机房 {}，稳态 {:.1}ms，评分 {:.1}；{reason}）",
-                    target.ip,
-                    target.colo.as_deref().unwrap_or("?"),
-                    target.warm_ms,
-                    target.score
-                );
-                tracing::warn!("{msg}");
-                let _ = self.deps.db.insert_event(&NewEventRecord {
-                    ts: now,
-                    category: "switch".into(),
-                    level: "warn".into(),
-                    ip: Some(expected_ip.to_string()),
-                    target_ip: Some(target.ip.to_string()),
-                    metric_ms: Some(target.warm_ms),
-                    threshold: Some(threshold_ms),
-                    message: msg.clone(),
-                });
-
-                let mut ev = WebhookEvent::new(WebhookEventKind::FailoverSwitch, msg);
-                ev.ip = Some(expected_ip.to_string());
-                ev.target_ip = Some(target.ip.to_string());
-                ev.regime = Some(st.regime);
-                self.deps.notifier.send_if_configured(cfg, &ev).await;
-            }
+        for ev in pending_webhooks {
+            self.deps.notifier.send_if_configured(cfg, &ev).await;
         }
     }
 }
@@ -569,4 +605,168 @@ pub(crate) async fn sync_rank0_dns(
     }
 
     all_ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    use bytes::Bytes;
+    use http::{Response, StatusCode};
+    use http_body_util::Full;
+    use hyper::body::Incoming;
+    use hyper::service::service_fn;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+    use url::Url;
+
+    use crate::db::SeedRow;
+    use crate::probe::http::test_support::make_test_tls_pair;
+
+    #[tokio::test]
+    async fn quick_switch_concurrent_probes_sync_regime_even_when_switching() {
+        let (srv_cfg, cli_cfg) = make_test_tls_pair("edge.health.local", vec![b"h2".to_vec()]);
+        let acceptor = TlsAcceptor::from(srv_cfg);
+        let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        // Simulate evening ramp-up: 127.0.0.2 (NRT) is fast (~15ms), while 127.0.0.3..=5 (SIN) are ~180ms
+        // so cohort median >= 150ms -> triggers Normal -> Degraded transition AND still switches to 127.0.0.2!
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let local_oct = match tcp.local_addr().map(|a| a.ip()) {
+                    Ok(IpAddr::V4(v4)) => v4.octets()[3],
+                    _ => 2,
+                };
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let io = TokioIo::new(tls);
+                    let svc = service_fn(move |_req: hyper::Request<Incoming>| async move {
+                        let (delay_ms, colo) = if local_oct == 2 {
+                            (15u64, "NRT")
+                        } else {
+                            (185u64, "SIN")
+                        };
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        let resp = Response::builder()
+                            .status(StatusCode::OK)
+                            .header("cf-ray", format!("1234567890abcdef-{colo}"))
+                            .body(Full::new(Bytes::from_static(b"ok")))
+                            .unwrap();
+                        Ok::<_, std::convert::Infallible>(resp)
+                    });
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(io, svc)
+                        .await;
+                });
+            }
+        });
+
+        let db = Database::open_in_memory().unwrap();
+        let mut st = db.get_runtime_state().unwrap();
+        st.current_ip = Some("127.0.0.1".into());
+        st.current_colo = Some("SIN".into());
+        st.current_warm_ms = 340.0;
+        st.regime = "normal".into();
+        st.env_warm_ms = 110.0;
+        db.save_runtime_state(&st).unwrap();
+
+        db.replace_seeds(&[
+            SeedRow {
+                ip: "127.0.0.2".into(),
+                colo: Some("NRT".into()),
+                score: 115.0,
+                warm_ms: 105.0,
+                mbps: Some(18.0),
+                consec_failures: 0,
+                last_seen: 1000,
+            },
+            SeedRow {
+                ip: "127.0.0.3".into(),
+                colo: Some("SIN".into()),
+                score: 105.0,
+                warm_ms: 98.0,
+                mbps: Some(15.0),
+                consec_failures: 0,
+                last_seen: 1000,
+            },
+            SeedRow {
+                ip: "127.0.0.4".into(),
+                colo: Some("SIN".into()),
+                score: 108.0,
+                warm_ms: 100.0,
+                mbps: Some(15.0),
+                consec_failures: 0,
+                last_seen: 1000,
+            },
+            SeedRow {
+                ip: "127.0.0.5".into(),
+                colo: Some("SIN".into()),
+                score: 110.0,
+                warm_ms: 102.0,
+                mbps: Some(14.0),
+                consec_failures: 0,
+                last_seen: 1000,
+            },
+        ])
+        .unwrap();
+
+        let cfg = AppConfig {
+            dry_run: true,
+            ..AppConfig::default()
+        };
+        let monitor = HealthMonitor::new(HealthMonitorDeps {
+            db: db.clone(),
+            config: Arc::new(RwLock::new(cfg.clone())),
+            switch_lock: Arc::new(Mutex::new(())),
+            propagation: PropagationTracker::new(db.clone()),
+            notifier: WebhookNotifier::new(),
+            snapshot: Arc::new(RwLock::new(HealthCheckSnapshot::default())),
+        });
+
+        let url = Url::parse(&format!("https://edge.health.local:{port}/")).unwrap();
+        let prober = HttpProber::with_shared_tls(
+            url,
+            Duration::from_secs(3),
+            vec![],
+            ColoFilter::default(),
+            cli_cfg,
+        )
+        .with_port_override(port);
+
+        monitor
+            .execute_quick_switch(
+                &cfg,
+                &prober,
+                IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+                false,
+                Some(340.0),
+                220.0,
+            )
+            .await;
+
+        let after = db.get_runtime_state().unwrap();
+        assert_eq!(after.current_ip.as_deref(), Some("127.0.0.2"));
+        assert_eq!(after.current_colo.as_deref(), Some("NRT"));
+        assert_eq!(
+            after.regime, "degraded",
+            "RegimeEngine MUST sync to degraded even when quick-switch succeeds!"
+        );
+        assert!(after.env_warm_ms >= 150.0);
+
+        let regime_events = db.list_events(Some("regime"), 10).unwrap();
+        assert_eq!(regime_events.len(), 1);
+        let switch_events = db.list_events(Some("switch"), 10).unwrap();
+        assert_eq!(switch_events.len(), 1);
+
+        server.abort();
+    }
 }

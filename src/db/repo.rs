@@ -149,6 +149,8 @@ pub struct SeedRow {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SubnetScoreRow {
     pub subnet: String,
+    #[serde(default)]
+    pub colo: Option<String>,
     pub http_score: f64,
     pub best_score: f64,
     pub hits: u32,
@@ -655,20 +657,25 @@ impl Database {
     pub fn load_subnet_scores(&self) -> Result<Vec<SubnetScoreRow>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
-            "SELECT subnet, http_score, best_score, hits, failures, tcp_score, tcp_samples, last_seen
+            "SELECT subnet, colo, http_score, best_score, hits, failures, tcp_score, tcp_samples, last_seen
              FROM subnet_scores",
         )?;
         let mut out = Vec::new();
         let rows = stmt.query_map([], |r| {
+            let colo = r
+                .get::<_, Option<String>>(1)?
+                .map(|s| s.trim().to_ascii_uppercase())
+                .filter(|s| !s.is_empty());
             Ok(SubnetScoreRow {
                 subnet: r.get(0)?,
-                http_score: r.get(1)?,
-                best_score: r.get(2)?,
-                hits: r.get::<_, i64>(3)?.max(0) as u32,
-                failures: r.get::<_, i64>(4)?.max(0) as u32,
-                tcp_score: r.get(5)?,
-                tcp_samples: r.get::<_, i64>(6)?.max(0) as u32,
-                last_seen: r.get(7)?,
+                colo,
+                http_score: r.get(2)?,
+                best_score: r.get(3)?,
+                hits: r.get::<_, i64>(4)?.max(0) as u32,
+                failures: r.get::<_, i64>(5)?.max(0) as u32,
+                tcp_score: r.get(6)?,
+                tcp_samples: r.get::<_, i64>(7)?.max(0) as u32,
+                last_seen: r.get(8)?,
             })
         })?;
         for row in rows {
@@ -685,9 +692,10 @@ impl Database {
         let tx = conn.transaction()?;
         {
             let mut stmt = tx.prepare(
-                "INSERT INTO subnet_scores (subnet, http_score, best_score, hits, failures, tcp_score, tcp_samples, last_seen)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                "INSERT INTO subnet_scores (subnet, colo, http_score, best_score, hits, failures, tcp_score, tcp_samples, last_seen)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT(subnet) DO UPDATE SET
+                    colo        = COALESCE(NULLIF(TRIM(excluded.colo), ''), subnet_scores.colo),
                     http_score  = excluded.http_score,
                     best_score  = excluded.best_score,
                     hits        = excluded.hits,
@@ -697,8 +705,15 @@ impl Database {
                     last_seen   = excluded.last_seen",
             )?;
             for r in rows {
+                let norm_colo = r
+                    .colo
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_ascii_uppercase);
                 stmt.execute(params![
                     r.subnet,
+                    norm_colo,
                     r.http_score,
                     r.best_score,
                     r.hits as i64,
@@ -1007,6 +1022,7 @@ mod tests {
 
         db.upsert_subnet_scores(&[SubnetScoreRow {
             subnet: "104.16.1.0/24".into(),
+            colo: Some("HKG".into()),
             http_score: 200.0,
             best_score: 200.0,
             hits: 3,
@@ -1017,6 +1033,28 @@ mod tests {
         }])
         .unwrap();
         assert_eq!(db.load_subnet_scores().unwrap().len(), 1);
+        assert_eq!(
+            db.load_subnet_scores().unwrap()[0].colo.as_deref(),
+            Some("HKG")
+        );
+
+        // Pure-TCP upsert with colo=None MUST preserve existing learned colo via COALESCE
+        db.upsert_subnet_scores(&[SubnetScoreRow {
+            subnet: "104.16.1.0/24".into(),
+            colo: None,
+            http_score: 200.0,
+            best_score: 200.0,
+            hits: 3,
+            failures: 0,
+            tcp_score: 265.0,
+            tcp_samples: 6,
+            last_seen: now + 60,
+        }])
+        .unwrap();
+        assert_eq!(
+            db.load_subnet_scores().unwrap()[0].colo.as_deref(),
+            Some("HKG")
+        );
 
         // Prune expired
         let pruned = db.prune_expired(now).unwrap();
@@ -1037,5 +1075,114 @@ mod tests {
         assert_eq!(db.query_metrics(0, now).unwrap().len(), 1);
         assert_eq!(db.list_events(Some("regime"), 10).unwrap().len(), 1);
         assert_eq!(db.list_dns_propagations(10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn migrates_v1_database_to_v2_and_backfills_most_frequent_subnet_colo() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("legacy_v1.db");
+
+        // Build a true Schema v1 SQLite database (no `colo` column in `subnet_scores`, user_version = 1)
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE runtime_state (
+                    id              INTEGER PRIMARY KEY CHECK (id = 1),
+                    current_ip      TEXT,
+                    current_colo    TEXT,
+                    current_score   REAL NOT NULL DEFAULT 0,
+                    current_warm_ms REAL NOT NULL DEFAULT 0,
+                    current_cold_ms REAL NOT NULL DEFAULT 0,
+                    current_mbps    REAL,
+                    last_switch_at  INTEGER,
+                    consec_failures INTEGER NOT NULL DEFAULT 0,
+                    regime          TEXT NOT NULL DEFAULT 'normal',
+                    env_warm_ms     REAL NOT NULL DEFAULT 110,
+                    env_speed_mbps  REAL NOT NULL DEFAULT 12,
+                    regime_since    INTEGER NOT NULL
+                );
+                INSERT INTO runtime_state (id, regime, env_warm_ms, env_speed_mbps, regime_since)
+                VALUES (1, 'normal', 110.0, 12.0, 1700000000);
+
+                CREATE TABLE runs (
+                    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+                    started_at         INTEGER NOT NULL,
+                    finished_at        INTEGER NOT NULL,
+                    trigger            TEXT NOT NULL,
+                    regime             TEXT NOT NULL,
+                    sampled_count      INTEGER NOT NULL,
+                    tcp_passed         INTEGER NOT NULL,
+                    coarse_passed      INTEGER NOT NULL,
+                    refine_total       INTEGER NOT NULL,
+                    refine_passed      INTEGER NOT NULL,
+                    switched           INTEGER NOT NULL DEFAULT 0,
+                    dns_ok             INTEGER NOT NULL DEFAULT 1
+                );
+                INSERT INTO runs (started_at, finished_at, trigger, regime, sampled_count, tcp_passed, coarse_passed, refine_total, refine_passed)
+                VALUES (1700000000, 1700000060, 'scheduled', 'normal', 1000, 800, 60, 12, 10);
+
+                CREATE TABLE run_candidates (
+                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id      INTEGER NOT NULL,
+                    ip          TEXT NOT NULL,
+                    source      TEXT NOT NULL,
+                    colo        TEXT,
+                    http_ok     INTEGER NOT NULL,
+                    http_total  INTEGER NOT NULL,
+                    passed      INTEGER NOT NULL
+                );
+                -- 172.64.53.0/24: NRT x3 vs SIN x1 -> NRT must win!
+                INSERT INTO run_candidates (run_id, ip, source, colo, http_ok, http_total, passed) VALUES
+                    (1, '172.64.53.10', 'coarse', 'NRT', 5, 5, 1),
+                    (1, '172.64.53.21', 'coarse', 'SIN', 5, 5, 1),
+                    (1, '172.64.53.35', 'seed',   'nrt', 5, 5, 1),
+                    (1, '172.64.53.88', 'coarse', 'NRT', 5, 5, 1),
+                    (1, '172.64.53.99', 'coarse', '',    0, 5, 0),
+                    (1, '172.64.53.77', 'coarse', NULL,  0, 5, 0);
+                -- 104.16.2.0/24: tie 2 vs 2 (SIN earlier, HKG most recent) -> HKG wins tie!
+                INSERT INTO run_candidates (run_id, ip, source, colo, http_ok, http_total, passed) VALUES
+                    (1, '104.16.2.10', 'coarse', 'SIN', 5, 5, 1),
+                    (1, '104.16.2.11', 'coarse', 'SIN', 5, 5, 1),
+                    (1, '104.16.2.20', 'coarse', 'HKG', 5, 5, 1),
+                    (1, '104.16.2.21', 'coarse', 'HKG', 5, 5, 1);
+
+                CREATE TABLE subnet_scores (
+                    subnet      TEXT PRIMARY KEY,
+                    http_score  REAL NOT NULL DEFAULT 0,
+                    best_score  REAL NOT NULL DEFAULT 0,
+                    hits        INTEGER NOT NULL DEFAULT 0,
+                    failures    INTEGER NOT NULL DEFAULT 0,
+                    tcp_score   REAL NOT NULL DEFAULT 500,
+                    tcp_samples INTEGER NOT NULL DEFAULT 0,
+                    last_seen   INTEGER NOT NULL
+                );
+                INSERT INTO subnet_scores (subnet, http_score, best_score, hits, failures, tcp_score, tcp_samples, last_seen) VALUES
+                    ('172.64.53.0/24', 195.0, 185.0, 8, 0, 250.0, 12, 1700000060),
+                    ('104.16.2.0/24',  230.0, 210.0, 4, 0, 290.0, 8,  1700000060),
+                    ('104.19.99.0/24', 0.0,   0.0,   0, 0, 620.0, 3,  1700000060);
+                "#,
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 1_i32).unwrap();
+        }
+
+        // Open with Database::open -> triggers automatic v1 -> v2 smooth migration & backfill
+        let db = Database::open(&db_path).unwrap();
+        {
+            let conn = db.lock();
+            let ver: i32 = conn
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap();
+            assert_eq!(ver, crate::db::schema::SCHEMA_VERSION);
+        }
+
+        let rows = db.load_subnet_scores().unwrap();
+        let by_sub: HashMap<String, SubnetScoreRow> =
+            rows.into_iter().map(|r| (r.subnet.clone(), r)).collect();
+
+        assert_eq!(by_sub["172.64.53.0/24"].colo.as_deref(), Some("NRT"));
+        assert_eq!(by_sub["104.16.2.0/24"].colo.as_deref(), Some("HKG"));
+        assert_eq!(by_sub["104.19.99.0/24"].colo, None);
     }
 }

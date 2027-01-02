@@ -8,7 +8,7 @@ use chrono::Utc;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, RwLock, mpsc};
+use tokio::sync::{Mutex, RwLock, Semaphore, mpsc};
 
 use crate::config::AppConfig;
 use crate::db::{
@@ -20,30 +20,37 @@ use crate::monitor::{
     WebhookNotifier,
 };
 use crate::probe::{
-    ColoFilter, HttpProber, ProbeStats, SpeedTestOutcome, SpeedTester, TcpPingConfig,
-    run_tcp_screen,
+    CoarseProbeResult, ColoFilter, HttpProber, ProbeStats, SpeedTestOutcome, SpeedTester,
+    TcpPingConfig, run_tcp_screen,
 };
 use crate::strategy::analyze_samples;
-use crate::strategy::regime::{Regime, RegimeEngine};
+use crate::strategy::regime::{Regime, RegimeEngine, RegimeUpdate};
 use crate::strategy::score::ProbeScore;
-use crate::strategy::seed::{SEED_POOL_CAPACITY, SeedPool};
+use crate::strategy::seed::{
+    SEED_POOL_CAPACITY, SeedPool, normalize_colo_key, select_with_soft_colo_cap,
+};
 use crate::strategy::speed_gate::{
     SPEED_PENALTY_MAX_WEIGHT, ScoredCandidate, SpeedCandidateInput, SpeedGateConfig,
     apply_speed_gate,
 };
-use crate::strategy::subnet::{SubnetScoreTable, load_subnets_from_path_or_default};
+use crate::strategy::subnet::{SubnetScoreTable, load_subnets_from_path_or_default, subnet_key};
 use crate::strategy::switch::{SwitchEvalInput, evaluate_switch};
 
 const TCP_PING_COUNT: usize = 4;
 const TCP_MIN_RECEIVED: usize = 3;
 const COARSE_CANDIDATE_COUNT: usize = 60;
+const COARSE_INPUT_MAX_PER_COLO: usize = 24;
 const COARSE_CONCURRENCY: usize = 6;
 const COARSE_PASS_COUNT: usize = 8;
+const COARSE_WINNERS_MAX_PER_COLO: usize = 4;
 const SEED_REFINE_COUNT: usize = 4;
+const REFINE_MAX_PER_SUBNET24: usize = 2;
+const REFINE_CONCURRENCY: usize = 4;
 const REFINE_PROBE_COUNT: usize = 5;
 const REFINE_MIN_SUCCESS: usize = 4;
 const SPEED_TEST_TARGET_COUNT: usize = 5;
 const SPEED_TEST_MAX_ATTEMPTS: usize = 8;
+const SPEED_TEST_SECONDARY_COLO_TOPUP: usize = 2;
 
 #[derive(Debug, Clone)]
 pub struct SchedulerTimings {
@@ -60,10 +67,10 @@ impl Default for SchedulerTimings {
     fn default() -> Self {
         Self {
             coarse_probe_interval: Duration::from_secs(2),
-            refine_probe_min_interval: Duration::from_secs(5),
-            refine_probe_max_interval: Duration::from_secs(8),
-            refine_candidate_min_interval: Duration::from_secs(5),
-            refine_candidate_max_interval: Duration::from_secs(8),
+            refine_probe_min_interval: Duration::from_millis(1200),
+            refine_probe_max_interval: Duration::from_millis(2000),
+            refine_candidate_min_interval: Duration::ZERO,
+            refine_candidate_max_interval: Duration::ZERO,
             extra_cold_interval: Duration::from_secs(2),
             backoff_pause: Duration::from_secs(60),
         }
@@ -77,8 +84,8 @@ impl SchedulerTimings {
             coarse_probe_interval: Duration::from_millis(200),
             refine_probe_min_interval: Duration::from_millis(250),
             refine_probe_max_interval: Duration::from_millis(350),
-            refine_candidate_min_interval: Duration::from_millis(200),
-            refine_candidate_max_interval: Duration::from_millis(300),
+            refine_candidate_min_interval: Duration::ZERO,
+            refine_candidate_max_interval: Duration::ZERO,
             extra_cold_interval: Duration::from_millis(200),
             backoff_pause: Duration::from_secs(5),
         }
@@ -584,14 +591,8 @@ impl AppRuntime {
         let mut seed_pool = SeedPool::from_rows(&seed_rows);
 
         let initial_state = self.db.get_runtime_state()?;
-        let mut regime_engine = RegimeEngine::from_persisted(
-            Regime::from_db_str(&initial_state.regime),
-            initial_state.env_warm_ms,
-            initial_state.env_speed_mbps,
-            initial_state.regime_since,
-        );
 
-        // 1. Hybrid Sampling (50% subnet weighted + 50% uniform random)
+        // 1. Hybrid Sampling (80% subnet weighted [<=4 hosts per /24] + 20% uniform patrol)
         let mut rng = StdRng::from_entropy();
         let sampled_ips = subnet_table.sample_hybrid(cfg.max_ips, now, &mut rng);
         tracing::info!(
@@ -600,7 +601,7 @@ impl AppRuntime {
             total_subnets = subnet_table.total_subnets(),
             recorded_subnets = subnet_table.recorded_count(),
             seeds = seed_pool.len(),
-            regime = regime_engine.regime.as_str(),
+            regime = initial_state.regime.as_str(),
             "开始新一轮优选"
         );
 
@@ -667,14 +668,15 @@ impl AppRuntime {
             if !tcp_outcome.proxy_anomaly {
                 let _ = self.db.upsert_subnet_scores(&subnet_table.all_rows());
             }
+            let cur_st = self.db.get_runtime_state().unwrap_or(initial_state);
             let run_id = self.db.insert_run_with_candidates(
                 &NewRunRecord {
                     started_at,
                     finished_at: Utc::now().timestamp(),
                     trigger: trigger.to_string(),
-                    regime: regime_engine.regime.as_str().to_string(),
-                    env_warm_ms: Some(regime_engine.env_warm_ms),
-                    env_speed_mbps: Some(regime_engine.env_speed_mbps),
+                    regime: cur_st.regime.clone(),
+                    env_warm_ms: Some(cur_st.env_warm_ms),
+                    env_speed_mbps: Some(cur_st.env_speed_mbps),
                     eff_min_speed_mbps: None,
                     eff_target_mbps: None,
                     sampled_count: sampled_ips.len(),
@@ -682,11 +684,11 @@ impl AppRuntime {
                     coarse_passed: 0,
                     refine_total: 0,
                     refine_passed: 0,
-                    assigned_ip: initial_state.current_ip.clone(),
-                    assigned_colo: initial_state.current_colo.clone(),
-                    assigned_warm_ms: Some(initial_state.current_warm_ms),
-                    assigned_cold_ms: Some(initial_state.current_cold_ms),
-                    assigned_mbps: initial_state.current_mbps,
+                    assigned_ip: cur_st.current_ip.clone(),
+                    assigned_colo: cur_st.current_colo.clone(),
+                    assigned_warm_ms: Some(cur_st.current_warm_ms),
+                    assigned_cold_ms: Some(cur_st.current_cold_ms),
+                    assigned_mbps: cur_st.current_mbps,
                     switched: false,
                     switch_reason: Some("无 IP 通过 TCP 443 快筛，保持原状".into()),
                     dns_ok: true,
@@ -695,17 +697,14 @@ impl AppRuntime {
             )?;
             return Ok(RoundOutcome {
                 run_id,
-                assigned_ip: initial_state
-                    .current_ip
-                    .as_deref()
-                    .and_then(|s| s.parse().ok()),
+                assigned_ip: cur_st.current_ip.as_deref().and_then(|s| s.parse().ok()),
                 switched: false,
                 had_passed_candidates: false,
                 proxy_anomaly: tcp_outcome.proxy_anomaly,
             });
         }
 
-        // 3. Concurrent Coarse Screen (Top 60 -> Top 8, pure warm score)
+        // 3. Concurrent Coarse Screen (Top 60 w/ soft cap 24/colo -> Top 8 w/ soft cap 4/colo)
         let probe_url = cfg.probe_uri()?;
         let prober = HttpProber::new(
             probe_url,
@@ -714,11 +713,12 @@ impl AppRuntime {
             ColoFilter::new(cfg.colo_allow.clone(), cfg.colo_block.clone()),
         )?;
 
-        let coarse_input: Vec<IpAddr> = tcp_passed
-            .iter()
-            .take(COARSE_CANDIDATE_COUNT)
-            .copied()
-            .collect();
+        let coarse_input = select_tcp_for_coarse(
+            &tcp_passed,
+            &subnet_table,
+            COARSE_CANDIDATE_COUNT,
+            COARSE_INPUT_MAX_PER_COLO,
+        );
         self.set_phase(
             "coarse_screen",
             format!("并发粗筛（{} 候选，{} 路）", coarse_input.len(), COARSE_CONCURRENCY),
@@ -732,50 +732,45 @@ impl AppRuntime {
             )
             .await;
         let coarse_passed_count = coarse_passed.len();
+        for item in &coarse_passed {
+            subnet_table.record_colo(item.ip, item.colo.as_deref());
+        }
         tracing::info!(
             passed = coarse_passed_count,
             total = coarse_input.len(),
             "HTTP 并发粗筛完成"
         );
 
-        let coarse_winners: Vec<IpAddr> = if !coarse_passed.is_empty() {
-            coarse_passed
-                .iter()
-                .take(COARSE_PASS_COUNT)
-                .map(|c| c.ip)
-                .collect()
-        } else {
-            tcp_passed.iter().take(COARSE_PASS_COUNT).copied().collect()
-        };
+        let coarse_winners = select_coarse_winners(
+            &coarse_passed,
+            &tcp_passed,
+            &subnet_table,
+            COARSE_PASS_COUNT,
+            COARSE_WINNERS_MAX_PER_COLO,
+        );
 
-        // 4. Assemble serial refine cohort: Seeds Top 4 + Coarse Top 8 + Current IP
-        let mut refine_list: Vec<(IpAddr, &'static str)> = Vec::new();
-        let mut seen_refine = HashSet::new();
-
-        for ip in seed_pool.select_for_refine(SEED_REFINE_COUNT) {
-            if seen_refine.insert(ip) {
-                refine_list.push((ip, "seed"));
-            }
-        }
-        for ip in coarse_winners {
-            if seen_refine.insert(ip) {
-                refine_list.push((ip, "coarse"));
-            }
-        }
-        if let Some(cur_ip) = initial_state
+        // 4. Assemble concurrent refine cohort: Seeds Top 4 + Coarse Top 8 (<=2 per /24) + Current IP
+        let initial_cur_ip = initial_state
             .current_ip
             .as_deref()
-            .and_then(|s| s.parse::<IpAddr>().ok())
-            && seen_refine.insert(cur_ip)
-        {
-            refine_list.push((cur_ip, "current"));
-        }
+            .and_then(|s| s.parse::<IpAddr>().ok());
+        let refine_seeds = seed_pool.select_for_refine(SEED_REFINE_COUNT);
+        let refine_list = assemble_refine_cohort(
+            &refine_seeds,
+            &coarse_winners,
+            initial_cur_ip,
+            REFINE_MAX_PER_SUBNET24,
+        );
 
         let refine_total = refine_list.len();
         let tested_set: HashSet<IpAddr> = refine_list.iter().map(|(ip, _)| *ip).collect();
-        tracing::info!(refine_total, "进入串行精测阶段");
+        tracing::info!(
+            refine_total,
+            concurrency = REFINE_CONCURRENCY,
+            "进入并发精测阶段"
+        );
 
-        // 5. Serial Refine (hyper single-connection 5 probes + optional extra cold observation)
+        // 5. 4-Way Concurrent Refine (hyper single-connection 5 probes + optional extra cold observation)
         struct RefinedItem {
             ip: IpAddr,
             source: &'static str,
@@ -788,50 +783,68 @@ impl AppRuntime {
             reject_note: Option<String>,
         }
 
-        let mut refined_all: Vec<RefinedItem> = Vec::with_capacity(refine_total);
-        for (idx, &(ip, source)) in refine_list.iter().enumerate() {
-            self.set_phase(
-                "refine",
-                format!("串行精测 {}/{refine_total} {ip} ({source})", idx + 1),
-            )
-            .await;
+        self.set_phase(
+            "refine",
+            format!("并发精测（{refine_total} 候选，{REFINE_CONCURRENCY} 路）"),
+        )
+        .await;
 
-            let stats = prober
-                .probe_connection(
-                    ip,
-                    REFINE_PROBE_COUNT,
-                    self.timings.refine_probe_min_interval,
-                    self.timings.refine_probe_max_interval,
-                    REFINE_MIN_SUCCESS,
-                )
-                .await;
+        let sem = Arc::new(Semaphore::new(REFINE_CONCURRENCY));
+        let mut refine_handles = Vec::with_capacity(refine_total);
+        let timings_snapshot = self.timings.clone();
+        let extra_cold_probes = cfg.extra_cold_probes;
 
-            if stats.should_backoff {
-                tracing::warn!(
-                    ip = %ip,
-                    pause_s = self.timings.backoff_pause.as_secs(),
-                    "串行精测命中 429 限流，退避暂停"
-                );
-                tokio::time::sleep(self.timings.backoff_pause).await;
-            }
-
-            let scored = ProbeScore::compute(&stats);
-            let passed_http = !stats.skip_node && stats.success >= REFINE_MIN_SUCCESS && scored.valid;
-            let mut cold_median_ms = scored.cold_ms;
-
-            if passed_http && cfg.extra_cold_probes > 0 {
-                let mut cold_samples = Vec::with_capacity(1 + cfg.extra_cold_probes);
-                if stats.cold_succeeded && stats.cold_ms > 0.0 {
-                    cold_samples.push(stats.cold_ms);
-                }
-                let extra = prober
-                    .cold_probe(ip, cfg.extra_cold_probes, self.timings.extra_cold_interval)
+        for &(ip, source) in &refine_list {
+            let prober = prober.clone();
+            let permit_sem = Arc::clone(&sem);
+            let timings = timings_snapshot.clone();
+            refine_handles.push(tokio::spawn(async move {
+                let _permit = permit_sem.acquire_owned().await.ok();
+                let stats = prober
+                    .probe_connection(
+                        ip,
+                        REFINE_PROBE_COUNT,
+                        timings.refine_probe_min_interval,
+                        timings.refine_probe_max_interval,
+                        REFINE_MIN_SUCCESS,
+                    )
                     .await;
-                cold_samples.extend(extra.samples_ms);
-                let (c_med, _) = analyze_samples(&cold_samples);
-                if c_med > 0.0 {
-                    cold_median_ms = c_med;
+
+                let scored = ProbeScore::compute(&stats);
+                let passed_http =
+                    !stats.skip_node && stats.success >= REFINE_MIN_SUCCESS && scored.valid;
+                let mut cold_median_ms = scored.cold_ms;
+
+                if passed_http && extra_cold_probes > 0 {
+                    let mut cold_samples = Vec::with_capacity(1 + extra_cold_probes);
+                    if stats.cold_succeeded && stats.cold_ms > 0.0 {
+                        cold_samples.push(stats.cold_ms);
+                    }
+                    let extra = prober
+                        .cold_probe(ip, extra_cold_probes, timings.extra_cold_interval)
+                        .await;
+                    cold_samples.extend(extra.samples_ms);
+                    let (c_med, _) = analyze_samples(&cold_samples);
+                    if c_med > 0.0 {
+                        cold_median_ms = c_med;
+                    }
                 }
+
+                (ip, source, stats, scored, cold_median_ms, passed_http)
+            }));
+        }
+
+        let mut refined_all: Vec<RefinedItem> = Vec::with_capacity(refine_total);
+        let mut any_refine_backoff = false;
+
+        for (idx, handle) in refine_handles.into_iter().enumerate() {
+            let Ok((ip, source, stats, scored, cold_median_ms, passed_http)) = handle.await else {
+                continue;
+            };
+
+            subnet_table.record_colo(ip, stats.colo.as_deref());
+            if stats.should_backoff {
+                any_refine_backoff = true;
             }
 
             if passed_http {
@@ -883,14 +896,14 @@ impl AppRuntime {
                 passed_http,
                 reject_note,
             });
+        }
 
-            if idx + 1 < refine_total {
-                sleep_range(
-                    self.timings.refine_candidate_min_interval,
-                    self.timings.refine_candidate_max_interval,
-                )
-                .await;
-            }
+        if any_refine_backoff {
+            tracing::warn!(
+                pause_s = self.timings.backoff_pause.as_secs(),
+                "并发精测命中 429 限流，批次完成后退避暂停"
+            );
+            tokio::time::sleep(self.timings.backoff_pause).await;
         }
 
         let mut http_passed: Vec<&RefinedItem> =
@@ -960,8 +973,9 @@ impl AppRuntime {
                         item.speed_ok = true;
                         item.mbps = Some(rounded);
                         if item.colo.is_none() {
-                            item.colo = colo;
+                            item.colo = colo.clone();
                         }
+                        subnet_table.record_colo(ip, colo.as_deref());
                         measured_mbps_by_ip.insert(ip, rounded);
                         positive_collected += 1;
                         tracing::info!(
@@ -987,6 +1001,72 @@ impl AppRuntime {
                         tracing::warn!(ip = %ip, reason = %reason, "下载测速失败");
                         if should_backoff {
                             tokio::time::sleep(self.timings.backoff_pause).await;
+                        }
+                    }
+                }
+            }
+
+            // Secondary-colo top-up: if top-5 max speed < target_speed_mbps, test up to 2 best
+            // untested candidates from colos not yet speed-tested in this round!
+            if !missing_aborted {
+                let topup_indices = select_secondary_colo_speedtest_indices(
+                    &speed_inputs,
+                    cfg.target_speed_mbps,
+                    SPEED_TEST_SECONDARY_COLO_TOPUP,
+                );
+                for idx in topup_indices {
+                    let ip = speed_inputs[idx].ip;
+                    let colo_label = speed_inputs[idx]
+                        .colo
+                        .clone()
+                        .unwrap_or_else(|| "?".to_string());
+                    self.set_phase(
+                        "speedtest",
+                        format!("异机房代表补测 {ip} ({colo_label})"),
+                    )
+                    .await;
+
+                    match tester.run(ip).await {
+                        SpeedTestOutcome::Success {
+                            mbps,
+                            bytes_read,
+                            duration,
+                            colo,
+                        } => {
+                            let rounded = (mbps * 100.0).round() / 100.0;
+                            speed_inputs[idx].speed_tested = true;
+                            speed_inputs[idx].speed_ok = true;
+                            speed_inputs[idx].mbps = Some(rounded);
+                            if speed_inputs[idx].colo.is_none() {
+                                speed_inputs[idx].colo = colo.clone();
+                            }
+                            subnet_table.record_colo(ip, colo.as_deref());
+                            measured_mbps_by_ip.insert(ip, rounded);
+                            tracing::info!(
+                                ip = %ip,
+                                colo = %colo_label,
+                                mbps = format!("{rounded:.2}"),
+                                kb = bytes_read / 1024,
+                                secs = format!("{:.2}", duration.as_secs_f64()),
+                                "异机房代表下载补测完成"
+                            );
+                        }
+                        SpeedTestOutcome::Missing { reason } => {
+                            tracing::warn!(url = %speed_url, reason = %reason, "异机房补测发现测速文件缺失，回退延迟优先");
+                            missing_aborted = true;
+                            break;
+                        }
+                        SpeedTestOutcome::Failed {
+                            reason,
+                            should_backoff,
+                        } => {
+                            speed_inputs[idx].speed_tested = true;
+                            speed_inputs[idx].speed_ok = false;
+                            speed_inputs[idx].speed_error = Some(reason.clone());
+                            tracing::warn!(ip = %ip, colo = %colo_label, reason = %reason, "异机房代表下载补测失败");
+                            if should_backoff {
+                                tokio::time::sleep(self.timings.backoff_pause).await;
+                            }
                         }
                     }
                 }
@@ -1025,22 +1105,26 @@ impl AppRuntime {
             }
 
             if !missing_aborted {
+                let live_env_speed = self
+                    .db
+                    .get_runtime_state()
+                    .map(|s| s.env_speed_mbps)
+                    .unwrap_or(initial_state.env_speed_mbps);
                 let gate_cfg = SpeedGateConfig {
                     bandwidth_priority: cfg.bandwidth_priority,
                     min_speed_mbps: cfg.min_speed_mbps,
                     target_speed_mbps: cfg.target_speed_mbps,
                 };
-                let gate = apply_speed_gate(&speed_inputs, regime_engine.env_speed_mbps, &gate_cfg);
+                let gate = apply_speed_gate(&speed_inputs, live_env_speed, &gate_cfg);
                 eff_min_speed = Some(gate.eff_min_speed_mbps);
                 eff_target_speed = Some(gate.eff_target_mbps);
 
                 for rej in &gate.rejected {
                     reject_notes_by_ip.insert(rej.ip, rej.reason.clone());
                     speed_rejected_hard_by_ip.insert(rej.ip, rej.is_hard_error);
-                    // Spec §3.2: ONLY hard speed-test failure penalizes subnet, NEVER low positive speed
-                    if rej.is_hard_error && !tcp_outcome.proxy_anomaly {
-                        subnet_table.record_http_failure(rej.ip, Utc::now().timestamp());
-                    }
+                    // v1.1: Candidates in `speed_inputs` already passed HTTP refine; do NOT call
+                    // `subnet_table.record_http_failure` on speed-test failure so top subnets are
+                    // never penalized during evening bandwidth congestion!
                 }
 
                 if !gate.tested_passed.is_empty() {
@@ -1070,35 +1154,10 @@ impl AppRuntime {
             }
         }
 
-        // 7. Update Environment Regime Engine (Top-5 warm median & tested speed median)
+        // 7. Prepare round warm & speed cohorts (RegimeEngine advances inside SwitchLock in Step 9!)
         let now_end = Utc::now().timestamp();
         let warm_cohort: Vec<f64> = http_passed.iter().map(|r| r.warm_ms).collect();
         let speed_cohort: Vec<f64> = measured_mbps_by_ip.values().copied().collect();
-        let reg_update = regime_engine.update_from_round(&warm_cohort, &speed_cohort, now_end);
-
-        if reg_update.transitioned {
-            let msg = format!(
-                "环境态势切换：{} → {}（大盘稳态 {:.1}ms，吞吐 {:.2} Mbps）",
-                reg_update.previous.label_zh(),
-                reg_update.current.label_zh(),
-                reg_update.env_warm_ms,
-                reg_update.env_speed_mbps
-            );
-            tracing::warn!("{msg}");
-            let _ = self.db.insert_event(&NewEventRecord {
-                ts: now_end,
-                category: "regime".into(),
-                level: "info".into(),
-                ip: initial_state.current_ip.clone(),
-                target_ip: None,
-                metric_ms: Some(reg_update.env_warm_ms),
-                threshold: None,
-                message: msg.clone(),
-            });
-            let mut ev = WebhookEvent::new(WebhookEventKind::RegimeChanged, msg);
-            ev.regime = Some(reg_update.current.as_str().into());
-            self.notifier.send_if_configured(cfg, &ev).await;
-        }
 
         // 8. Update SeedPool (refresh refined existing seeds, then upsert Top 10 winners)
         //    & SubnetScoreTable (Relative HTTP Score)
@@ -1168,19 +1227,49 @@ impl AppRuntime {
             })
             .collect();
 
-        // 9. Switch decision & DNS update under SwitchLock
+        // 9. Advance RegimeEngine from fresh live_state, evaluate same/cross-colo switch & update DNS under SwitchLock
         let mut switched = false;
         let switch_reason: Option<String>;
         let mut dns_ok = true;
         let mut assigned_candidate: Option<ScoredCandidate> = None;
+        let regime_engine: RegimeEngine;
+        let mut pending_regime_webhook: Option<WebhookEvent> = None;
 
         {
             let _guard = self.switch_lock.lock().await;
             let mut live_state = self.db.get_runtime_state()?;
-            live_state.regime = regime_engine.regime.as_str().to_string();
-            live_state.env_warm_ms = regime_engine.env_warm_ms;
-            live_state.env_speed_mbps = regime_engine.env_speed_mbps;
-            live_state.regime_since = regime_engine.regime_since;
+            let (updated_engine, reg_update) = advance_regime_from_live_state(
+                &mut live_state,
+                &warm_cohort,
+                &speed_cohort,
+                now_end,
+            );
+            regime_engine = updated_engine;
+
+            if reg_update.transitioned {
+                let msg = format!(
+                    "环境态势切换：{} → {}（大盘稳态 {:.1}ms，吞吐 {:.2} Mbps）",
+                    reg_update.previous.label_zh(),
+                    reg_update.current.label_zh(),
+                    reg_update.env_warm_ms,
+                    reg_update.env_speed_mbps
+                );
+                tracing::warn!("{msg}");
+                let _ = self.db.insert_event(&NewEventRecord {
+                    ts: now_end,
+                    category: "regime".into(),
+                    level: "info".into(),
+                    ip: live_state.current_ip.clone(),
+                    target_ip: None,
+                    metric_ms: Some(reg_update.env_warm_ms),
+                    threshold: None,
+                    message: msg.clone(),
+                });
+                let mut ev = WebhookEvent::new(WebhookEventKind::RegimeChanged, msg);
+                ev.regime = Some(reg_update.current.as_str().into());
+                ev.ip = live_state.current_ip.clone();
+                pending_regime_webhook = Some(ev);
+            }
 
             if let Some(top) = final_ranked.first() {
                 let live_cur_ip = live_state
@@ -1196,11 +1285,24 @@ impl AppRuntime {
                 let current_was_tested = live_cur_ip.is_some_and(|cur| tested_set.contains(&cur));
                 let current_round_score =
                     current_rank.map(|r| final_ranked[r - 1].final_score);
+                let current_colo = current_rank
+                    .and_then(|r| final_ranked[r - 1].colo.clone())
+                    .or_else(|| live_state.current_colo.clone())
+                    .or_else(|| {
+                        live_cur_ip
+                            .and_then(|ip| subnet_table.subnet_colo(ip).map(str::to_string))
+                    });
+                let candidate_colo = top
+                    .colo
+                    .clone()
+                    .or_else(|| subnet_table.subnet_colo(top.ip).map(str::to_string));
 
                 let decision = evaluate_switch(&SwitchEvalInput {
                     current_ip: live_cur_ip,
+                    current_colo,
                     current_baseline_score: live_state.current_score,
                     candidate_ip: top.ip,
+                    candidate_colo,
                     candidate_score: top.final_score,
                     current_rank,
                     current_was_tested,
@@ -1278,6 +1380,10 @@ impl AppRuntime {
             }
 
             self.db.save_runtime_state(&live_state)?;
+        }
+
+        if let Some(ev) = pending_regime_webhook {
+            self.notifier.send_if_configured(cfg, &ev).await;
         }
 
         // 10. Persist run summary, metric series, and live UI status snapshot
@@ -1528,21 +1634,140 @@ async fn try_update_ip_list(cfg: &AppConfig) {
     }
 }
 
-async fn sleep_range(min: Duration, max: Duration) {
-    if min.is_zero() && max.is_zero() {
-        return;
-    }
-    let dur = if max <= min {
-        min
+fn select_tcp_for_coarse(
+    tcp_passed: &[IpAddr],
+    subnet_table: &SubnetScoreTable,
+    target_count: usize,
+    max_per_colo: usize,
+) -> Vec<IpAddr> {
+    select_with_soft_colo_cap(tcp_passed.to_vec(), target_count, max_per_colo, |&ip| {
+        subnet_table.subnet_colo(ip).map(str::to_string)
+    })
+}
+
+fn select_coarse_winners(
+    coarse_passed: &[CoarseProbeResult],
+    tcp_fallback: &[IpAddr],
+    subnet_table: &SubnetScoreTable,
+    target_count: usize,
+    max_per_colo: usize,
+) -> Vec<IpAddr> {
+    if !coarse_passed.is_empty() {
+        select_with_soft_colo_cap(
+            coarse_passed.to_vec(),
+            target_count,
+            max_per_colo,
+            |c| {
+                c.colo
+                    .clone()
+                    .or_else(|| subnet_table.subnet_colo(c.ip).map(str::to_string))
+            },
+        )
+        .into_iter()
+        .map(|c| c.ip)
+        .collect()
     } else {
-        use rand::Rng;
-        let lo = min.as_millis() as u64;
-        let hi = max.as_millis() as u64;
-        Duration::from_millis(rand::thread_rng().gen_range(lo..=hi))
-    };
-    if !dur.is_zero() {
-        tokio::time::sleep(dur).await;
+        select_with_soft_colo_cap(tcp_fallback.to_vec(), target_count, max_per_colo, |&ip| {
+            subnet_table.subnet_colo(ip).map(str::to_string)
+        })
     }
+}
+
+fn assemble_refine_cohort(
+    seeds: &[IpAddr],
+    coarse_winners: &[IpAddr],
+    current_ip: Option<IpAddr>,
+    max_per_subnet24: usize,
+) -> Vec<(IpAddr, &'static str)> {
+    let cap = max_per_subnet24.max(1);
+    let mut refine_list: Vec<(IpAddr, &'static str)> = Vec::new();
+    let mut seen_refine = HashSet::new();
+    let mut subnet_counts: HashMap<String, usize> = HashMap::new();
+
+    for (&ip, source) in seeds
+        .iter()
+        .map(|ip| (ip, "seed"))
+        .chain(coarse_winners.iter().map(|ip| (ip, "coarse")))
+    {
+        if seen_refine.contains(&ip) {
+            continue;
+        }
+        let sub = subnet_key(ip);
+        let cnt = subnet_counts.entry(sub).or_insert(0);
+        if *cnt < cap {
+            *cnt += 1;
+            seen_refine.insert(ip);
+            refine_list.push((ip, source));
+        }
+    }
+
+    if let Some(cur_ip) = current_ip
+        && seen_refine.insert(cur_ip)
+    {
+        refine_list.push((cur_ip, "current"));
+    }
+
+    refine_list
+}
+
+fn select_secondary_colo_speedtest_indices(
+    speed_inputs: &[SpeedCandidateInput],
+    target_speed_mbps: f64,
+    max_topup: usize,
+) -> Vec<usize> {
+    if max_topup == 0 || target_speed_mbps <= 0.0 || speed_inputs.is_empty() {
+        return Vec::new();
+    }
+    let max_measured = speed_inputs
+        .iter()
+        .filter(|c| c.speed_ok)
+        .filter_map(|c| c.mbps)
+        .fold(0.0_f64, f64::max);
+    if max_measured >= target_speed_mbps {
+        return Vec::new();
+    }
+
+    let mut tested_colos: HashSet<String> = speed_inputs
+        .iter()
+        .filter(|c| c.speed_tested)
+        .filter_map(|c| normalize_colo_key(c.colo.as_deref()))
+        .collect();
+
+    let mut picked = Vec::with_capacity(max_topup);
+    for (idx, item) in speed_inputs.iter().enumerate() {
+        if item.speed_tested {
+            continue;
+        }
+        if let Some(colo_key) = normalize_colo_key(item.colo.as_deref())
+            && tested_colos.insert(colo_key)
+        {
+            picked.push(idx);
+            if picked.len() >= max_topup {
+                break;
+            }
+        }
+    }
+    picked
+}
+
+fn advance_regime_from_live_state(
+    live_state: &mut RuntimeStateRow,
+    warm_cohort: &[f64],
+    speed_cohort: &[f64],
+    now_ts: i64,
+) -> (RegimeEngine, RegimeUpdate) {
+    let mut engine = RegimeEngine::from_persisted(
+        Regime::from_db_str(&live_state.regime),
+        live_state.env_warm_ms,
+        live_state.env_speed_mbps,
+        live_state.regime_since,
+    );
+    let update = engine.update_from_round(warm_cohort, speed_cohort, now_ts);
+    live_state.regime = engine.regime.as_str().to_string();
+    live_state.env_warm_ms = engine.env_warm_ms;
+    live_state.env_speed_mbps = engine.env_speed_mbps;
+    live_state.regime_since = engine.regime_since;
+    (engine, update)
 }
 
 struct SeedRoundObservation {
@@ -1862,5 +2087,179 @@ mod tests {
         assert_eq!(solo_pool.entries()[0].consec_failures, 1);
         run_gate_and_reconcile(&mut solo_pool, &solo_failed, 12.0, &cfg, 3600);
         assert!(!solo_pool.contains(solo_seed));
+    }
+
+    #[test]
+    fn funnel_soft_colo_quotas_and_refine_subnet_dedup_work_with_single_colo_fallback() {
+        use crate::strategy::subnet::parse_cidrs_to_subnets;
+
+        let subnets = parse_cidrs_to_subnets("104.16.0.0/16\n172.64.0.0/16");
+        let mut table = SubnetScoreTable::new(subnets, vec![]);
+
+        // 50 fast SIN subnets + 20 NRT subnets + 10 unknown-colo subnets
+        let mut tcp_passed = Vec::new();
+        for i in 1..=50u8 {
+            let addr = IpAddr::V4(Ipv4Addr::new(104, 16, i, 10));
+            table.record_colo(addr, Some("SIN"));
+            tcp_passed.push(addr);
+        }
+        for i in 1..=20u8 {
+            let addr = IpAddr::V4(Ipv4Addr::new(172, 64, i, 10));
+            table.record_colo(addr, Some("NRT"));
+            tcp_passed.push(addr);
+        }
+        for i in 60..=69u8 {
+            tcp_passed.push(IpAddr::V4(Ipv4Addr::new(104, 16, i, 10))); // unknown colo
+        }
+
+        // Multi-colo TCP -> Coarse (60 slots, soft cap 24/colo): SIN capped at 24, NRT 20 + 10 unknown = 54,
+        // Pass 2 backfills 6 deferred SIN -> 30 SIN + 20 NRT + 10 unknown = 60!
+        let coarse_in = select_tcp_for_coarse(
+            &tcp_passed,
+            &table,
+            COARSE_CANDIDATE_COUNT,
+            COARSE_INPUT_MAX_PER_COLO,
+        );
+        assert_eq!(coarse_in.len(), 60);
+        let nrt_in = coarse_in
+            .iter()
+            .filter(|&&ip| table.subnet_colo(ip) == Some("NRT"))
+            .count();
+        assert_eq!(nrt_in, 20, "all 20 NRT candidates must survive SIN TCP flood");
+
+        // Single-colo COLO_ALLOW setup (70 SIN only): Pass 2 backfills to full 60 slots!
+        let sin_only: Vec<IpAddr> = (1..=70u8)
+            .map(|i| {
+                let addr = IpAddr::V4(Ipv4Addr::new(104, 16, 100 + i, 1));
+                table.record_colo(addr, Some("SIN"));
+                addr
+            })
+            .collect();
+        let sin_coarse_in = select_tcp_for_coarse(
+            &sin_only,
+            &table,
+            COARSE_CANDIDATE_COUNT,
+            COARSE_INPUT_MAX_PER_COLO,
+        );
+        assert_eq!(sin_coarse_in.len(), 60);
+
+        // Coarse -> Refine (8 slots, soft cap 4/colo)
+        let mut coarse_passed = Vec::new();
+        for i in 1..=6u8 {
+            coarse_passed.push(CoarseProbeResult {
+                ip: IpAddr::V4(Ipv4Addr::new(104, 16, i, 10)),
+                colo: Some("SIN".into()),
+                warm_score: 90.0 + i as f64,
+                warm_ms: 85.0,
+                cold_ms: 210.0,
+                tcp_ms: Some(65.0),
+                tls_ms: Some(80.0),
+            });
+        }
+        for i in 1..=5u8 {
+            coarse_passed.push(CoarseProbeResult {
+                ip: IpAddr::V4(Ipv4Addr::new(172, 64, 53, i)), // same /24!
+                colo: Some("NRT".into()),
+                warm_score: 110.0 + i as f64,
+                warm_ms: 105.0,
+                cold_ms: 230.0,
+                tcp_ms: Some(55.0),
+                tls_ms: Some(70.0),
+            });
+        }
+        let winners = select_coarse_winners(
+            &coarse_passed,
+            &tcp_passed,
+            &table,
+            COARSE_PASS_COUNT,
+            COARSE_WINNERS_MAX_PER_COLO,
+        );
+        assert_eq!(winners.len(), 8);
+        assert_eq!(
+            winners
+                .iter()
+                .filter(|ip| ip.to_string().starts_with("172.64.53."))
+                .count(),
+            4
+        );
+
+        // Refine list assembly: seed + coarse capped at <= 2 IPs per /24, current_ip always appended!
+        let seeds = vec![IpAddr::V4(Ipv4Addr::new(172, 64, 53, 99))];
+        let cur_ip = IpAddr::V4(Ipv4Addr::new(172, 64, 53, 200));
+        let cohort = assemble_refine_cohort(&seeds, &winners, Some(cur_ip), REFINE_MAX_PER_SUBNET24);
+
+        let seed_and_coarse_53 = cohort
+            .iter()
+            .filter(|(ip, src)| *src != "current" && subnet_key(*ip) == "172.64.53.0/24")
+            .count();
+        assert_eq!(
+            seed_and_coarse_53, 2,
+            "seed + coarse must cap duplicate /24 at 2 distinct IPs"
+        );
+        assert!(
+            cohort.contains(&(cur_ip, "current")),
+            "current_ip must always be appended even if /24 already reached 2"
+        );
+    }
+
+    #[test]
+    fn secondary_colo_speedtest_topup_picks_best_untested_colos_only_when_below_target() {
+        let inputs_slow = vec![
+            speed_input(ip(1, 1), "SIN", 110.0, 100.0, true, Some(3.2)),
+            speed_input(ip(1, 2), "SIN", 112.0, 102.0, true, Some(4.5)),
+            speed_input(ip(1, 3), "SIN", 115.0, 105.0, true, Some(3.8)),
+            speed_input(ip(1, 4), "SIN", 118.0, 108.0, true, Some(2.9)),
+            speed_input(ip(1, 5), "SIN", 120.0, 110.0, true, Some(4.1)),
+            speed_input(ip(1, 6), "SIN", 122.0, 112.0, false, None), // already-tested colo SIN -> skip
+            speed_input(ip(2, 1), "NRT", 130.0, 120.0, false, None), // best NRT -> pick!
+            speed_input(ip(2, 2), "NRT", 135.0, 125.0, false, None), // 2nd NRT -> skip
+            speed_input(ip(3, 1), "HKG", 140.0, 130.0, false, None), // best HKG -> pick!
+            speed_input(ip(4, 1), "LAX", 150.0, 140.0, false, None), // 3rd untested colo -> capped at 2
+        ];
+
+        let topup = select_secondary_colo_speedtest_indices(&inputs_slow, 10.0, 2);
+        assert_eq!(topup, vec![6, 8]);
+
+        // When top-5 already achieved >= target_speed_mbps (10.0), zero extra speedtests are run
+        let mut inputs_fast = inputs_slow;
+        inputs_fast[1].mbps = Some(14.5);
+        assert!(select_secondary_colo_speedtest_indices(&inputs_fast, 10.0, 2).is_empty());
+    }
+
+    #[test]
+    fn live_state_regime_advance_preserves_mid_run_health_degraded_transition() {
+        let db = Database::open_in_memory().unwrap();
+
+        // Round starts at t=1000 in Normal (105ms, 14 Mbps)
+        let mut start_st = db.get_runtime_state().unwrap();
+        start_st.regime = "normal".into();
+        start_st.env_warm_ms = 105.0;
+        start_st.env_speed_mbps = 14.0;
+        start_st.regime_since = 1000;
+        db.save_runtime_state(&start_st).unwrap();
+
+        // Mid-run (t=1040): HealthMonitor 5-seed cohort senses evening congestion -> Degraded (210ms)
+        let mut mid_st = db.get_runtime_state().unwrap();
+        mid_st.regime = "degraded".into();
+        mid_st.env_warm_ms = 210.0;
+        mid_st.regime_since = 1040;
+        db.save_runtime_state(&mid_st).unwrap();
+
+        // Step 9 acquires SwitchLock at t=1085 and loads fresh live_state with boundary cohort (128ms, 7.2Mbps)
+        // Hysteresis check: from Degraded(210ms), EMA warm = 0.5*210 + 0.5*128 = 169ms (> 130ms) -> MUST stay Degraded!
+        let mut live_state = db.get_runtime_state().unwrap();
+        let (engine, reg_up) = advance_regime_from_live_state(
+            &mut live_state,
+            &[122.0, 125.0, 128.0, 130.0, 135.0],
+            &[7.0, 7.2, 7.5],
+            1085,
+        );
+        db.save_runtime_state(&live_state).unwrap();
+
+        assert_eq!(engine.regime, Regime::Degraded);
+        assert!(!reg_up.transitioned);
+        assert_eq!(live_state.regime, "degraded");
+        assert_eq!(live_state.regime_since, 1040);
+        assert!((live_state.env_warm_ms - 169.0).abs() < 1e-6);
     }
 }

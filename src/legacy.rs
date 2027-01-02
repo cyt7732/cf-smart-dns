@@ -191,6 +191,7 @@ pub fn import_legacy_payloads(
 
             rows.push(SubnetScoreRow {
                 subnet: subnet.to_string(),
+                colo: None,
                 http_score,
                 best_score,
                 hits: rec.hits,

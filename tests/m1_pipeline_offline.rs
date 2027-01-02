@@ -217,6 +217,7 @@ async fn m1_end_to_end_offline_pipeline_from_probe_to_sqlite() {
 
     let subnets = parse_cidrs_to_subnets("127.0.0.0/24\n104.16.0.0/22");
     let mut subnet_table = SubnetScoreTable::new(subnets, vec![]);
+    subnet_table.record_colo(winner.ip, winner.colo.as_deref());
     subnet_table.record_http_hits(&[(winner.ip, winner.final_score)], now);
     db.upsert_subnet_scores(&subnet_table.all_rows()).unwrap();
 
@@ -225,8 +226,10 @@ async fn m1_end_to_end_offline_pipeline_from_probe_to_sqlite() {
 
     let decision = evaluate_switch(&SwitchEvalInput {
         current_ip: None,
+        current_colo: None,
         current_baseline_score: 0.0,
         candidate_ip: winner.ip,
+        candidate_colo: winner.colo.clone(),
         candidate_score: winner.final_score,
         current_rank: None,
         current_was_tested: false,
