@@ -166,6 +166,7 @@ export interface SeedRow {
 
 export interface SubnetSnapshotEntry {
   subnet: string;
+  colo?: string | null;
   effective_score: number;
   http_score: number;
   best_score: number;

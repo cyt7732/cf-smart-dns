@@ -805,6 +805,17 @@ pub async fn get_changelog() -> Json<serde_json::Value> {
         "current": env!("CARGO_PKG_VERSION"),
         "releases": [
             {
+                "version": "1.1.0",
+                "date": "2027-01-02",
+                "title": "机房拓扑感知筛选漏斗与同窗并发精测",
+                "highlights": [
+                    "机房拓扑感知筛选漏斗：80/20 聚焦多主机抽样（单 /24 最多 4 主机）、网段 colo 记忆与 SQLite v2 历史自动回填，粗筛/精测/种子池全链路启用两趟单机房软配额",
+                    "4 路同窗并发精测与防横跳切换守卫：单轮优选耗时压缩约 5 倍（~530s → ~90s），新增同/跨机房差异化切换门槛（同机房平稳态 ≥25%/35分、劣化态 ≥35%/60分）抑制赢家诅咒",
+                    "下载测速首 128 KB 慢启动预热扣除与低速轮异机房代表补测：还原长肥管道真实稳态吞吐，最多追加 2 个异机房榜首补测并免除 HTTP 合格网段的测速超时重罚",
+                    "状态机边界收口与看板升级：快切 5 种子并发探测、小大盘水位双向同步与目标慢阈值校验，修复主循环 regime 并发写回竞态，优质 /24 网段榜新增机房三字码徽章"
+                ]
+            },
+            {
                 "version": "1.0.1",
                 "date": "2026-12-26",
                 "title": "种子池僵尸种子修复与健康监测 TLS 会话复用",
@@ -936,7 +947,7 @@ mod tests {
             .unwrap();
         assert_eq!(r_put.status(), StatusCode::OK);
 
-        // 5. Changelog endpoint returns current version and latest 1.0.1 release entry
+        // 5. Changelog endpoint returns current version and latest 1.1.0 release entry
         let r_cl = app
             .oneshot(
                 Request::builder()
@@ -951,6 +962,6 @@ mod tests {
         let cl_bytes = r_cl.into_body().collect().await.unwrap().to_bytes();
         let cl: serde_json::Value = serde_json::from_slice(&cl_bytes).unwrap();
         assert_eq!(cl["current"], env!("CARGO_PKG_VERSION"));
-        assert_eq!(cl["releases"][0]["version"], "1.0.1");
+        assert_eq!(cl["releases"][0]["version"], "1.1.0");
     }
 }

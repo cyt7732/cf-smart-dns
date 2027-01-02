@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.1.0] - 2027-01-02
+
+### Highlights
+- **机房拓扑感知筛选漏斗 (`src/db/schema.rs`, `src/strategy/subnet.rs`, `src/strategy/seed.rs`, `src/scheduler.rs`)**：混合抽样升级为 `80/20` 聚焦多主机抽样（单 `/24` 每轮最多抽取 4 个不同主机 IP）；新增网段 `colo` 记忆并在 SQLite Schema `v1 → v2` 迁移时自动从历史记录回填；粗筛入围（`24/60`）、粗筛晋级（`4/8`）与种子池（`6/10`）全链路引入两趟单机房软配额，兼顾异地机房热备与单机房满额回填。
+- **4 路同窗并发精测与防横跳切换守卫 (`src/scheduler.rs`, `src/strategy/switch.rs`)**：精测队列升级为 4 路同窗并发探测并收紧节拍，单轮优选总耗时压缩约 5 倍（`~530s → ~90s`），消除候选间跨时段水位偏差；新增同/跨机房差异化切换门槛（同机房平稳态 `≥ 25% / 35 分`、劣化态 `≥ 35% / 60 分`），显著抑制同机房赢家诅咒横跳。
+- **下载测速慢启动预热扣除与异机房代表补测 (`src/probe/speed.rs`, `src/scheduler.rs`)**：下载测速扣除首 `128 KB` TCP/TLS 慢启动预热段后计算稳态吞吐（小载荷 `< 384 KB` 自动回退全程均值）；前 5 名未达目标带宽时自动补测最多 2 个异机房榜首代表，同时免除已通过 HTTP 精测候选因测速超时导致的网段 `http_score` 重罚。
+- **状态机边界收口与看板网段机房徽章 (`src/monitor/health.rs`, `src/strategy/switch.rs`, `src/scheduler.rs`, `web/src/views/PoolsView.tsx`)**：健康监测快切改为 5 种子并发探测（含异机房种子保底），双向同步小大盘 `RegimeEngine` 水位并校验目标种子延迟不超动态慢阈值；修复主循环收尾 `regime` 并发写回覆写竞态；Web 看板优质 `/24` 网段榜新增 `CF-RAY` 机房三字码徽章展示。
+
 ## [1.0.1] - 2026-12-26
 
 ### Fixed

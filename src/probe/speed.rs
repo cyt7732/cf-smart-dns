@@ -20,6 +20,8 @@ use crate::probe::{
 
 pub const DEFAULT_SPEEDTEST_MAX_BYTES: usize = 4 * 1024 * 1024;
 pub const MIN_VALID_SPEEDTEST_BYTES: usize = 64 * 1024;
+pub const SPEEDTEST_WARMUP_BYTES: usize = 128 * 1024;
+pub const MIN_STEADY_WINDOW_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone)]
 pub enum SpeedTestOutcome {
@@ -144,6 +146,7 @@ impl SpeedTester {
         let mut body = resp.into_body();
         let mut bytes_read = 0usize;
         let dl_start = Instant::now();
+        let mut warmup_anchor: Option<(usize, Instant)> = None;
 
         while bytes_read < self.max_bytes {
             let remaining_total = deadline.saturating_duration_since(Instant::now());
@@ -164,6 +167,9 @@ impl SpeedTester {
                 Ok(Some(Ok(frame))) => {
                     if let Some(chunk) = frame.data_ref() {
                         bytes_read += chunk.len();
+                        if warmup_anchor.is_none() && bytes_read >= SPEEDTEST_WARMUP_BYTES {
+                            warmup_anchor = Some((bytes_read, Instant::now()));
+                        }
                     }
                 }
                 Ok(Some(Err(e))) => {
@@ -190,7 +196,8 @@ impl SpeedTester {
             }
         }
 
-        let duration = dl_start.elapsed();
+        let dl_end = Instant::now();
+        let duration = dl_end.saturating_duration_since(dl_start);
         if bytes_read == 0 || duration.is_zero() {
             return SpeedTestOutcome::Failed {
                 reason: format!("未读取到测速数据 (bytes={bytes_read})"),
@@ -208,7 +215,18 @@ impl SpeedTester {
             };
         }
 
-        let mbps = (bytes_read as f64 * 8.0) / duration.as_secs_f64() / 1_000_000.0;
+        let steady_window = warmup_anchor.and_then(|(warmup_bytes, warmup_instant)| {
+            let steady_bytes = bytes_read.saturating_sub(warmup_bytes);
+            let steady_elapsed = dl_end.saturating_duration_since(warmup_instant);
+            (steady_bytes >= MIN_STEADY_WINDOW_BYTES
+                && steady_elapsed >= Duration::from_millis(20))
+            .then_some((steady_bytes, steady_elapsed))
+        });
+        let mbps = if let Some((steady_bytes, steady_elapsed)) = steady_window {
+            (steady_bytes as f64 * 8.0) / steady_elapsed.as_secs_f64() / 1_000_000.0
+        } else {
+            (bytes_read as f64 * 8.0) / duration.as_secs_f64() / 1_000_000.0
+        };
         SpeedTestOutcome::Success {
             mbps,
             bytes_read,
@@ -512,5 +530,154 @@ mod tests {
             other => panic!("expected idle timeout Failed, got {other:?}"),
         }
         server.abort();
+    }
+
+    async fn spawn_paced_speed_server(
+        chunks: Vec<(usize, u64)>,
+    ) -> (u16, Arc<ClientConfig>, tokio::task::JoinHandle<()>) {
+        let (server_cfg, client_cfg) =
+            make_test_tls_pair("speed.test.local", vec![b"http/1.1".to_vec()]);
+        let acceptor = TlsAcceptor::from(server_cfg);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let chunks = Arc::new(chunks);
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                let chunks = Arc::clone(&chunks);
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let io = TokioIo::new(tls);
+                    let svc = service_fn(move |_req: hyper::Request<Incoming>| {
+                        let chunks = Arc::clone(&chunks);
+                        async move {
+                            let (tx, rx) = tokio::sync::mpsc::channel::<
+                                Result<Frame<Bytes>, std::io::Error>,
+                            >(8);
+                            tokio::spawn(async move {
+                                for &(len, delay_ms) in chunks.iter() {
+                                    if delay_ms > 0 {
+                                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                                    }
+                                    if tx
+                                        .send(Ok(Frame::data(Bytes::from(vec![b'z'; len]))))
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                            });
+                            let resp = Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/octet-stream")
+                                .header("cf-ray", "789abc-SJC")
+                                .body(http_body_util::BodyExt::boxed(MpscBody { rx }))
+                                .unwrap();
+                            Ok::<_, std::convert::Infallible>(resp)
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, svc)
+                        .await;
+                });
+            }
+        });
+
+        (port, client_cfg, handle)
+    }
+
+    #[tokio::test]
+    async fn speedtest_excludes_slow_start_warmup_and_falls_back_on_small_payload() {
+        // 1. Payload >= 384 KiB (128 KiB slow-start warmup over ~420ms + 320 KiB steady over ~60ms):
+        //    steady-state throughput must exclude the initial 128 KiB slow-start stall.
+        let (port, client_cfg, server) = spawn_paced_speed_server(vec![
+            (64 * 1024, 0),
+            (64 * 1024, 420),
+            (80 * 1024, 15),
+            (80 * 1024, 15),
+            (80 * 1024, 15),
+            (80 * 1024, 15),
+        ])
+        .await;
+        let url = Url::parse(&format!("https://speed.test.local:{port}/speedtest")).unwrap();
+        let tester = SpeedTester::new(
+            url,
+            Duration::from_secs(5),
+            Duration::from_secs(2),
+            vec![],
+        )
+        .unwrap()
+        .with_tls_config(client_cfg);
+
+        match tester.run(IpAddr::V4(Ipv4Addr::LOCALHOST)).await {
+            SpeedTestOutcome::Success {
+                mbps,
+                bytes_read,
+                duration,
+                colo,
+            } => {
+                assert_eq!(bytes_read, (128 + 320) * 1024);
+                assert_eq!(colo.as_deref(), Some("SJC"));
+                assert!(duration >= Duration::from_millis(450));
+                let full_transfer_mbps =
+                    (bytes_read as f64 * 8.0) / duration.as_secs_f64() / 1_000_000.0;
+                assert!(
+                    full_transfer_mbps < 10.0,
+                    "full-transfer mbps should be dragged down by slow start, got {full_transfer_mbps}"
+                );
+                assert!(
+                    mbps > full_transfer_mbps * 2.0 && mbps > 15.0,
+                    "steady-state mbps ({mbps}) should reflect fast post-warmup window rather than full transfer ({full_transfer_mbps})"
+                );
+            }
+            other => panic!("expected Success for 448 KiB paced stream, got {other:?}"),
+        }
+        server.abort();
+
+        // 2. Smaller payload < 384 KiB (128 KiB warmup + 128 KiB post-warmup < 256 KiB steady window):
+        //    must gracefully fall back to the full-transfer formula.
+        let (port_small, client_cfg_small, server_small) = spawn_paced_speed_server(vec![
+            (64 * 1024, 0),
+            (64 * 1024, 300),
+            (64 * 1024, 20),
+            (64 * 1024, 20),
+        ])
+        .await;
+        let url_small =
+            Url::parse(&format!("https://speed.test.local:{port_small}/speedtest")).unwrap();
+        let tester_small = SpeedTester::new(
+            url_small,
+            Duration::from_secs(5),
+            Duration::from_secs(2),
+            vec![],
+        )
+        .unwrap()
+        .with_tls_config(client_cfg_small);
+
+        match tester_small.run(IpAddr::V4(Ipv4Addr::LOCALHOST)).await {
+            SpeedTestOutcome::Success {
+                mbps,
+                bytes_read,
+                duration,
+                ..
+            } => {
+                assert_eq!(bytes_read, 256 * 1024);
+                let expected_full_mbps =
+                    (bytes_read as f64 * 8.0) / duration.as_secs_f64() / 1_000_000.0;
+                assert!(
+                    (mbps - expected_full_mbps).abs() < 1e-6,
+                    "expected fallback full-transfer mbps {expected_full_mbps}, got {mbps}"
+                );
+            }
+            other => panic!("expected Success for 256 KiB fallback stream, got {other:?}"),
+        }
+        server_small.abort();
     }
 }

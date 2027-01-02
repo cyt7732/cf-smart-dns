@@ -79,7 +79,7 @@ export function PoolsView() {
         <div>
           <h2 className="text-lg font-semibold text-white">种子库与优质 /24 网段</h2>
           <p className="text-xs text-slate-400">
-            种子库保留历史 Top 10（最久未测自动轮换），网段采用轮内相对分 [180..420] + 1/score³ 加权抽样
+            种子库保留 Top 10（单机房软上限 6 席异地热备），网段采用 80/20 聚焦多主机抽样 + 轮内相对分 [180..420]
           </p>
         </div>
         <button
@@ -198,6 +198,11 @@ export function PoolsView() {
                     <div className="flex items-center gap-2">
                       <span className="mono-num w-5 text-xs text-slate-500">{i + 1}</span>
                       <span className="mono-num text-sm font-semibold text-white">{sn.subnet}</span>
+                      {sn.colo && sn.colo.trim() !== '' && (
+                        <span className="px-1.5 py-0.5 rounded-md border border-sky-400/20 bg-sky-400/10 text-[10px] font-semibold text-sky-300 mono-num">
+                          {sn.colo}
+                        </span>
+                      )}
                     </div>
                     <div className="mono-num flex items-center gap-3 text-xs">
                       <span className="text-emerald-300">相对分 {sn.effective_score.toFixed(1)}</span>

@@ -1,6 +1,6 @@
 [package]
 name = "cf-smart-dns"
-version = "1.0.1"
+version = "1.1.0"
 edition = "2024"
 description = "Cloudflare edge IP optimizer and smart DNS daemon with regime-aware dynamic strategy"
 license = "MIT"
